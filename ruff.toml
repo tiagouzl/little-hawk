@@ -1,18 +1,11 @@
 line-length = 120
 target-version = "py310"
-# Estilo compacto intencional — fora do formatador.
-# engine/runtime corrigidos (RUF034/PLR0402/F811) e agora lint-clean; mantidos fora do
-# formatador para preservar semi-colons compactos (verificados manualmente: `ruff check engine/ runtime/`).
-# cli/transplants/examples/scripts já passam no lint quando verificados isoladamente,
-# mantidos fora do lint/format global por legado.
+# scripts/ (estilo legado compacto: SIM113/PLR0402/RUF100/SIM222/SIM115 em
+# cython_poc.py, onnx_export.py, onnx_full.py, verify_g6_versions.py) fica fora
+# do LINT. data/ é referência upstream verbatim (rwkv_v7_numpy.py) + artefatos locais.
 extend-exclude = [
-    "engine/",
-    "runtime/",
-    "cli/main.py",
-    "transplants/",
-    "examples/",
     "scripts/",
-    "data/",  # referência upstream verbatim (rwkv_v7_numpy.py) + artefatos locais
+    "data/",
 ]
 
 [lint]
@@ -29,3 +22,8 @@ ignore = [
 
 [lint.extend-per-file-ignores]
 "tests/*" = ["E402"]  # sys.path antes dos imports do projeto
+
+# Estilo compacto intencional — runtime/, cli/main.py, transplants/ e examples/
+# (lint-clean, verificados 2026-12) ficam fora do FORMATADOR via
+# `--extend-exclude` nos alvos `make fmt`/`make fmt-check` (ruff 0.16.4 ignora
+# per-command excludes em config; verificado empiricamente).

@@ -5,13 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md requirements.txt ./
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-
 RUN useradd --create-home --shell /bin/bash appuser
 
+# pip install precisa do fonte (setuptools lê os pacotes em pyproject); .dockerignore
+# já exclui *.npz, *_meta.json, venv/ e .git
 COPY . .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir ".[api]"
 RUN chown -R appuser:appuser /app
 USER appuser
 

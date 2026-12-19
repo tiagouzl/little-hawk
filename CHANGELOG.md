@@ -2,6 +2,23 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### 🔧 Correções
+- Speculative: `verify_chunk` ramo estacionário agora persiste o V cache no buffer (antes retornava V stale; divergência real com aceitação ≥1 após `max_cap`). Testes comparam K e V e E2E greedy `speculative_k=4` vs `0`.
+- Speculative: gate de `generate` consertado (`supports_verify_chunk` em `MultiLayerEngine`; antes `hasattr(engine, "verify_chunk")` era sempre falso) e agora respeita `sampling_config`/`sampler.config.max_tokens`, emite EOS de forma consistente e não ultrapassa `max_tokens` em rodadas com vários drafts aceitos.
+- API: gerações em engines não thread-safe (evicção Nexus/Salience, ONNX) são serializadas por lock global; FIFO NumPy mantém concorrência. `/health` expõe evicção efetiva e `serialized`; cancelamento em espera do lock aborta antes do prefill.
+- ONNX: `get_engine` consome `npz_path` e a API passa o caminho configurado; ONNX + evicção não-fifo emite aviso de fallback para FIFO.
+- Tokenizer: `load_donor_vocab` busca `tokenizer.json` apenas no diretório exato do donor no cache HF, valida consistência de tamanho (com warning) e cai para o vocab embutido ou `RuntimeError("Vocabulário vazio…")`; não carrega mais tokenizer de outro modelo.
+- Runtime: `generate` sem `sampling_config` usa `sampler.config.max_tokens` (não 80 fixo); painel seguro para engines sem janela (`max_cap<=0`/`W<=0`); remoção de código morto no speculative.
+- Evicção Nexus: documentação alinhada ao comportamento real (top-k=32 menores scores + sorteio uniforme; algoritmo validado no RULER intocado).
+- Docs: docstring ONNX alinhada ao CHANGELOG (600 steps, diff 1.5e-4, 1.21×).
+
+### 🏗️ Infra
+- `pyproject.toml` como fonte única de dependências no CI e Docker (`.[dev]`/`.[api]`); `requirements.txt` removido. Docker build + smoke test validados.
+- `ruff check .` agora cobre `engine/`, `runtime/`, `cli/main.py`, `transplants/` e `examples/`; formatter mantém exclusão do legado compacto via Makefile.
+- Resultados de benchmark movidos da raiz para `benchmarks/results/`; `scripts/perf_check.sh` e `scripts/roofline_bench.py` mantidos e validados.
+
 ## [0.9.0] - 2026-09-13
 
 ### ✨ Novos
