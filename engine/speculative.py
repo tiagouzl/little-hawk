@@ -32,9 +32,7 @@ def can_verify(engine, n_ctx, k):
     if n_ctx <= engine.S:
         return False  # escrevendo sinks — raro e barato sequencial
     # cruzamento fill→estacionária muda fórmula de slot no meio do chunk
-    if n_ctx <= engine.max_cap < n_ctx + k:
-        return False
-    return True
+    return not (n_ctx <= engine.max_cap < n_ctx + k)
 
 
 def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
@@ -96,9 +94,10 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
         vv = _vv.reshape(1, k, layer.n_heads, layer.d_k).transpose(0, 2, 1, 3)
 
         if stationary:
-            # write-per-query replica a ordem temporal do step(): t_j é escrito,
-            # então atende. Sem máscara — a query enxerga o conteúdo STALE dos
-            # slots futuros (chaves e VALORES), exatamente como o sequencial.
+            # write-per-query replica a ordem temporal do step(): t_j é escrito
+            # (K E V persistidos no buffer), então atende. Sem máscara — a query
+            # enxerga o conteúdo STALE dos slots futuros (chaves e VALORES),
+            # exatamente como o sequencial.
             v_sink = vc[:, :, :S, :]
             v_win = vc[:, :, S:, :].copy()  # snapshot stale
             sc_rows = []
@@ -106,6 +105,7 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
             for j in range(k):
                 si = cand_slots[j] - S
                 kc[:, :, cand_slots[j] : cand_slots[j] + 1, :] = kk[:, :, j : j + 1, :]
+                vc[:, :, cand_slots[j] : cand_slots[j] + 1, :] = vv[:, :, j : j + 1, :]
                 v_win[:, :, si : si + 1, :] = vv[:, :, j : j + 1, :]  # valor fresco p/ esta query
                 qr_j = _rope_numpy(q[:, :, j : j + 1, :], pos_q[j : j + 1], engine.inv_freq)
                 kr_j = _rope_numpy(kc[:, :, S:, :], rankings[j], engine.inv_freq)

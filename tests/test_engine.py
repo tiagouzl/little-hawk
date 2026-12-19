@@ -333,6 +333,67 @@ class TestNexusSalience:
         assert p.salience[victim] == 0.0
 
 
+class TestNexusContract:
+    """Contrato REAL do NexusEviction (validado no RULER): a vítima é um
+    sorteio uniforme (seed fixa) entre os k=min(32,|anel|) slots de MENOR
+    score do anel intermediário — NÃO é amostragem ponderada pelo score.
+    Cauda recente (R slots mais recentes) protegida; sinks fora do anel.
+    """
+
+    def _filled(self, seed=42):
+        from engine.eviction import NexusEviction
+
+        p = NexusEviction(S=4, W=64, R=8, seed=seed)
+        for n in range(5, 5 + 64 + 1):  # enche a janela (W=64 slots)
+            p.next_slot(n)
+        assert len(p.order) == 64
+        return p
+
+    def test_protected_tail_never_victims(self):
+        # (a) na hora da seleção, os R slots mais recentes nunca são vítimas
+        p = self._filled()
+        for _ in range(300):
+            tail = set(p.order[-p.R :])
+            victim, _ = p.next_slot(100)
+            assert victim not in tail
+
+    def test_high_scores_never_victims(self):
+        # (b) com 40 slots de score baixo no anel (>k=32), os de score alto
+        # ficam fora do filtro top-k e nunca são vítimas
+        p = self._filled()
+        ring = p.order[: p.W - p.R]
+        for s in ring[:40]:
+            p.scores[s] = 0.0
+        for s in ring[40:]:
+            p.scores[s] = 1.0
+        victims = {p.next_slot(100)[0] for _ in range(300)}
+        assert not (set(ring[40:]) & victims), "slot de score alto virou vítima"
+
+    def test_randomization_among_lowest(self):
+        # (c) na hora da seleção, a vítima está SEMPRE entre os k=32 menores
+        # scores do anel (sorteio uniforme entre eles); com seed fixa,
+        # muitos slots distintos são escolhidos em 300 chamadas (randomização viva)
+        p = self._filled(seed=7)
+        ring0 = p.order[: p.W - p.R]
+        rng = np.random.default_rng(0)
+        perm = rng.permutation(len(ring0))
+        for s in p.order:
+            p.scores[s] = 1.0  # todo o resto alto
+        for rank, pos in enumerate(map(int, perm[:32])):  # 32 menores, scores distintos
+            p.scores[ring0[pos]] = 0.01 * (rank + 1)
+        victims = []
+        for _ in range(300):
+            ring = p.order[: p.W - p.R]
+            rs = p.scores[ring]
+            k = min(32, len(ring))
+            kth = np.partition(rs, k - 1)[k - 1]
+            cands = {int(s) for s in ring if p.scores[s] <= kth}  # ≥k slots, incluindo os k do filtro
+            victim, _ = p.next_slot(100)
+            assert victim in cands, "vítima fora do conjunto dos menores scores"
+            victims.append(victim)
+        assert len(set(victims)) >= 25, f"randomização morta: só {len(set(victims))} slots distintos"
+
+
 class TestVerifyChunk:
     """Fase A speculative: verify_chunk ≡ steps sequenciais (obrigatório)."""
 
@@ -381,6 +442,76 @@ class TestVerifyChunk:
         np.testing.assert_allclose(bat_lg, seq_lg, atol=5e-2, rtol=1e-2)
         d = max(np.abs(ca[i][0] - cb[i][0]).max() for i in range(eng.n_layers))
         assert d < 5e-2, f"cache divergiu: {d}"
+        # V cache deve ser persistido (regressão P0: o ramo estacionário do
+        # verify_chunk não escrevia vc, deixando V stale — diff ~1.0 vs ~1e-2
+        # com o fix; medido 1.1e-2, mesma ordem do K)
+        dv = max(np.abs(ca[i][1] - cb[i][1]).max() for i in range(eng.n_layers))
+        assert dv < 2e-2, f"cache V divergiu: {dv}"
+
+    def test_stationary_greedy_equivalence(self):
+        """E2E da regressão P0: com V cache persistido, o caminho speculative
+        (k=4) e o sequencial (k=0) produzem a MESMA sequência greedy, mesmo
+        cruzando n_ctx > max_cap (prompt 41 tokens + 30 gerados, max_cap=32).
+        """
+        import runtime.inference as inf_mod
+        from runtime.inference import LittleHawkInference, SamplingConfig
+        from runtime.tokenizer import BPETokenizer, CORPUS
+
+        tok = BPETokenizer()
+        tok.train(CORPUS, vocab_size=512, verbose=False)
+        eng = MultiLayerEngine(
+            d_model=128, n_heads=4, n_layers=2, sink_size=4, window_size=28, vocab_size=len(tok.vocab)
+        )
+        assert eng.max_cap == 32
+        cfg = SamplingConfig(max_tokens=30, temperature=1.0, top_k=1, top_p=1.0, rep_penalty=1.0, min_p=0.0)
+        # Prompt de par alternado ([1, 105, 32]*... = 41 tokens > max_cap=32):
+        # com o engine toy (seed 42), argmax após o prefill == 105 == o 1º
+        # draft n-gram, então a 1ª rodada aceita 1 draft — condição
+        # obrigatória: com aceitação 0 o rollback restaura K E V e a falha do
+        # V cache fica mascarada. Ids arbitrários não correspondem a texto →
+        # shortcut: encode fixo (o caminho spec e o step operam sobre ids).
+        # 1 = engine.bos_id (o bos_id=2 do BPE toy só entra no filtro de
+        # `generated`, que com rep_penalty=1.0 é inerte).
+        prompt_ids = [1] + [105, 32] * 20
+        assert eng.bos_id == 1 and len(prompt_ids) > eng.max_cap
+        orig_encode = tok.encode
+        tok.encode = lambda _s, add_bos=True: prompt_ids
+
+        def run(k):
+            got = []
+            hawk = LittleHawkInference(tok, eng)
+            hawk.generate(
+                "X",
+                sampling_config=cfg,
+                panel=False,
+                speculative_k=k,
+                on_token=lambda _t, _i, s: got.append(s["token_id"]),
+            )
+            return got
+
+        # o spy na função do módulo garante que o verificador batched de fato
+        # rodou (sem isso o teste passaria trivialmente e não provaria nada).
+        calls = []
+        orig = inf_mod.verify_chunk
+        rng_state = np.random.get_state()  # Sampler consome o global; restauro no fim
+
+        def spy(*a, **kw):
+            calls.append(1)
+            return orig(*a, **kw)
+
+        inf_mod.verify_chunk = spy
+        try:
+            try:
+                a = run(4)
+                b = run(0)
+            finally:
+                inf_mod.verify_chunk = orig
+                np.random.set_state(rng_state)
+        finally:
+            tok.encode = orig_encode
+        assert len(calls) > 0, "verify_chunk nunca rodou — teste não exerceu o caminho spec"
+        assert len(a) == len(b)
+        assert a == b, f"sequência greedy divergiu: k=4 {a} vs k=0 {b}"
 
     def test_fill_phase_equivalence(self):
         eng = MultiLayerEngine(d_model=128, n_heads=4, n_layers=2, sink_size=4, window_size=28, vocab_size=512)
@@ -427,6 +558,7 @@ class TestSpeculativePhaseB:
         from runtime.inference import SamplingConfig
 
         hawk, _ = self._hawk()
+        np.random.seed(0)  # amostragem estocástica pode sortear EOS antes de 30
         cfg = SamplingConfig(max_tokens=30, temperature=0.7)
         # regime H1: prompt repetitivo garante hits de n-gram
         prompt = ("memória e atenção fluem pelo cache. " * 12).strip()
@@ -442,6 +574,7 @@ class TestSpeculativePhaseB:
         from runtime.inference import SamplingConfig
 
         hawk, _ = self._hawk()
+        np.random.seed(0)  # amostragem estocástica pode sortear EOS antes de 10
         cfg = SamplingConfig(max_tokens=10, temperature=0.7)
         out, st = hawk._generate_speculative("zzq", cfg, None, k=4)
         assert st.emitted == 10 and st.rounds == 0  # sem hits → puro fallback

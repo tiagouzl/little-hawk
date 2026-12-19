@@ -120,6 +120,18 @@ class LittleHawkInference:
         self.sampler = sampler or Sampler(SamplingConfig())
 
     def _panel(self, step, wp, sm, ts, lat, ev, nl):
+        if self.max_cap <= 0 or self.W <= 0:
+            # Engine sem janela (ex.: Rwkv7Engine S=W=max_cap=0): sem barra de cache.
+            # Guarda evita ZeroDivisionError ao dividir por max_cap/W em on_finish/loop.
+            return [
+                f"{DIM}{'─'*44}{RESET}",
+                f"  {BOLD}{MAGENTA}LITTLE HAWK{RESET}  {DIM}{nl}L · sem janela{RESET}",
+                f"{DIM}{'─'*44}{RESET}",
+                f"  {DIM}step{RESET}      {WHITE}{step:>6}{RESET}",
+                f"  {DIM}latência{RESET}  {WHITE}{lat:>5.1f} ms{RESET}", f"",
+                f"  {DIM}último token{RESET}", f"  {YELLOW}{ts!r:<18}{RESET}",
+                f"{DIM}{'─'*44}{RESET}"
+            ]
         fi = min(step + 1, self.max_cap)
         wf = max(0, min(step + 1 - self.S, self.W))
         bw = 32
@@ -163,7 +175,7 @@ class LittleHawkInference:
         - Pode ser usado em API, CLI, etc
         - speculative_k > 0 ativa N-gram speculative decoding greedy (Fase B)
         """
-        if speculative_k and hasattr(self.engine, "verify_chunk"):
+        if speculative_k and getattr(self.engine, "supports_verify_chunk", False):
             from engine.speculative import can_verify
             if can_verify(self.engine, self.max_cap + 1, speculative_k):
                 text, _spec_stats = self._generate_speculative(
@@ -189,7 +201,7 @@ class LittleHawkInference:
                 n_ctx += 1
                 logits, caches, win_ptr, sm = self.engine.step(tid, caches, win_ptr, n_ctx)
                 last_logits = logits[0]
-        for step in range(sampling_config.max_tokens if sampling_config else 80):
+        for step in range(sampler.config.max_tokens):
             t0 = time.perf_counter()
             nid = sampler.sample(last_logits.copy(), generated=generated)
             n_ctx += 1
@@ -197,7 +209,7 @@ class LittleHawkInference:
             last_logits = logits[0]
             lat = (time.perf_counter() - t0) * 1000
             ts = self.tok.id_to_token.get(nid, self.tok.UNK).replace("Ġ", " ").replace("Ċ", "↵")
-            if n_ctx > self.max_cap:
+            if self.max_cap and n_ctx > self.max_cap:
                 ev += 1
             if nid == self.tok.eos_id:
                 break
@@ -234,7 +246,7 @@ class LittleHawkInference:
         Sampler consultado apenas para o token bônus — rascunhos são
         aceitos/rejeitados por argmax do alvo.
         """
-        from runtime.speculative import NGramSpeculator, SpeculativeStats, restore_slot
+        from runtime.speculative import NGramSpeculator, SpeculativeStats
 
         eng = self.engine
         stats = SpeculativeStats()
@@ -251,16 +263,10 @@ class LittleHawkInference:
         for i in range(len(ids) - spec.n + 1):
             spec.observe(ids[i:i + spec.n])
         ev = 0; lat = 0.0; sm = 0.0; ts = ""
-        sampler = self.sampler
-        max_tokens = cfg.max_tokens if cfg else 80
+        sampler = self.sampler if cfg is None else Sampler(cfg)
+        max_tokens = sampler.config.max_tokens
         n_ctx = 0
         t_start = time.perf_counter()
-
-        def feed_and_emit(nid):
-            nonlocal lat, ts, ev
-            decoded = sdec.push(nid)
-            if on_token:
-                on_token(decoded, stats.emitted, {"latency": lat, "step": stats.emitted, "token_id": nid})
 
         # prefill compartilhado com caminho normal
         lg, caches, win_ptr, sm = eng.prefill(ids, caches)
@@ -314,19 +320,21 @@ class LittleHawkInference:
             win_ptr = (win_ptr + m) % eng.W
             n_ctx += m
             for j in range(m):
+                if emitted_count >= max_tokens:
+                    break
                 nid = drafts[j]
-                generated.append(nid); all_ids.append(nid)
-                spec.observe(all_ids[-spec.n:])
-                emit_fn = sdec.push(nid)
-                if on_token:
-                    on_token(emit_fn, stats.emitted,
-                             {"latency": lat, "step": stats.emitted, "token_id": nid})
-                stats.emitted += 1; emitted_count += 1
-                if n_ctx > eng.max_cap:
-                    ev += 1
                 if nid == self.tok.eos_id:
                     stopped = True
                     break
+                generated.append(nid); all_ids.append(nid)
+                spec.observe(all_ids[-spec.n:])
+                dec = sdec.push(nid)
+                if on_token:
+                    on_token(dec, stats.emitted,
+                             {"latency": lat, "step": stats.emitted, "token_id": nid})
+                stats.emitted += 1; emitted_count += 1
+                if eng.max_cap and n_ctx > eng.max_cap:
+                    ev += 1
 
             if stopped or emitted_count >= max_tokens:
                 break
@@ -339,7 +347,7 @@ class LittleHawkInference:
             stats.forwards += 1
             lat = (time.perf_counter() - t0) * 1000
             ts = self.tok.id_to_token.get(nid, self.tok.UNK).replace("Ġ", " ").replace("Ċ", "↵")
-            if n_ctx > eng.max_cap:
+            if eng.max_cap and n_ctx > eng.max_cap:
                 ev += 1
             if nid == self.tok.eos_id:
                 stopped = True
@@ -363,7 +371,7 @@ class LittleHawkInference:
             stats.forwards += 1
             lat = (time.perf_counter() - t0) * 1000
             ts = self.tok.id_to_token.get(nid, self.tok.UNK).replace("Ġ", " ").replace("Ċ", "↵")
-            if n_ctx > eng.max_cap:
+            if eng.max_cap and n_ctx > eng.max_cap:
                 ev += 1
             if nid == self.tok.eos_id:
                 break

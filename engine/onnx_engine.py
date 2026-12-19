@@ -5,13 +5,14 @@ Implementa mesma interface que MultiLayerEngine.step via ONNX Runtime
 com cache circular 512 + position freeze. Ativado via LITTLE_HAWK_ONNX=1.
 
 Export: `python -c "from engine.onnx_engine import OnnxEngine; OnnxEngine()"`
-gera /tmp/little_hawk_full_30L.onnx (705 MB, 30L). Validado 5 steps diff <1e-3.
+gera /tmp/little_hawk_full_30L.onnx (705 MB, 30L). Validado 600 steps vs NumPy:
+diff máx de logits 1.5e-04, top-1/top-5 verificados (CHANGELOG 0.6.0).
 
 Uso:
   LITTLE_HAWK_ONNX=1 python little_hawk_cli.py infer --weights little_hawk_weights.npz --prompt "..."
   # fallback para NumPy se ONNX não disponível
 
-Benchmark 30L 1 thread: NumPy 134 ms (fill) → ONNX 92 ms (1.45×) / 77 ms (FFN 6.6×)
+Benchmark 30L OMP=1: ONNX 91 ms/step vs NumPy 110 ms/step (1.21×); FFN-only 6.6× (294→44 ms, teto)
 """
 import os
 from pathlib import Path

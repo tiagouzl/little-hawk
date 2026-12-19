@@ -9,6 +9,8 @@ from .mojo_kernels import prefill_layer_forward
 
 
 class MultiLayerEngine:
+    supports_verify_chunk = True  # opt-in para speculative (engine/speculative.py)
+
     def __init__(self,d_model=128,n_heads=4,n_layers=2,sink_size=4,window_size=28,vocab_size=512,rope_base=10000.0,seed=42,eviction="fifo"):
         self.d_model=d_model;self.n_heads=n_heads;self.d_k=d_model//n_heads
         self.n_layers=n_layers;self.S=sink_size;self.W=window_size

@@ -60,7 +60,7 @@ Exemplos:
         type=str,
         default=os.getenv("LITTLE_HAWK_EVICTION", "fifo"),
         choices=["fifo", "nexus", "nexus-salience"],
-        help="Política de evicção: fifo (StreamingLLM), nexus (reservoir ponderado) ou nexus-salience (reservoir + piso de surpresa na chegada)",
+        help="Política de evicção: fifo (StreamingLLM), nexus (top-k + sorteio uniforme) ou nexus-salience (nexus + piso de surpresa na chegada)",
     )
     infer_parser.add_argument("--no-panel", action="store_true", help="Sem painel de telemetria")
     infer_parser.add_argument(
@@ -127,7 +127,7 @@ def handle_infer(args):
 
     eviction = getattr(args, "eviction", os.getenv("LITTLE_HAWK_EVICTION", "fifo"))
     if eviction == "nexus":
-        print(f"  {CYAN}Evicção Nexus (reservoir ponderado) ativa — trilha D{RESET}")
+        print(f"  {CYAN}Evicção Nexus (top-k + sorteio uniforme) ativa — trilha D{RESET}")
     tok, engine = build_tokenizer_and_engine(args.weights, eviction=eviction)
     hawk = LittleHawkInference(tokenizer=tok, engine=engine)
 

@@ -2,9 +2,13 @@
 engine/eviction.py — Políticas de evicção para StreamingKVCache
 
 FIFO (atual): win_ptr circular, sobrescreve o mais antigo sem julgamento.
-Nexus (reservoir ponderado): usa scores de atenção para decidir vítima,
-mantendo sinks + janela recente intactos e gerindo o anel intermediário
-via reservoir sampling ponderado (ver ANALISE.md §20).
+Nexus: usa scores de atenção (EMA) para decidir a vítima, mas o mecanismo
+NÃO é reservoir/amostragem ponderada — é um filtro top-k + sorteio:
+os k=min(32, |anel|) slots de MENOR score no anel intermediário (W-R)
+são selecionados (argpartition) e a vítima é sorteada UNIFORMEMENTE
+entre eles (rng.choice, seed fixa). A cauda recente (R slots mais
+recentes) é protegida e os sinks ficam fora do anel (ver ANALISE.md §20;
+comportamento validado no RULER).
 """
 
 import numpy as np
@@ -30,8 +34,17 @@ class FIFOEviction:
 
 class NexusEviction:
     """
-    Reservoir ponderado — mantém S sinks + R recentes intactos,
-    anel intermediário (W-R) gerido por scores de atenção.
+    Filtro top-k + sorteio uniforme — NÃO é reservoir/amostragem ponderada.
+
+    Mantém S sinks + cauda recente R intactos; a vítima sai do anel
+    intermediário (W-R slots) assim:
+
+    1. filtro: os k=min(32, |anel|) slots de MENOR score do anel
+       (argpartition — seleção NÃO proporcional ao score);
+    2. sorteio: rng.choice UNIFORME entre esses k (seed fixa → determinístico).
+
+    A cauda recente (R slots mais recentes de self.order) nunca é vítima
+    na hora da seleção; sinks ficam fora do anel por construção.
 
     - scores: array [max_cap] com massa de atenção acumulada (EMA)
     - R: tamanho da janela recente protegida (ex: 64)
@@ -48,7 +61,8 @@ class NexusEviction:
         self.rng = np.random.default_rng(seed)
         # scores por slot (apenas janela, sinks não participam)
         self.scores = np.zeros(self.max_cap, dtype=np.float32)
-        # contador de inserções no anel intermediário
+        # contador de evicções no anel intermediário (nome histórico "reservoir";
+        # a seleção real é top-k + sorteio uniforme, ver docstring)
         self.n_reservoir = 0
         # Ordem de recência dos slots vivos (exclui sinks), mais antigo → mais novo.
         # Fonte da verdade para LEITURA (ctx_array) e ESCrita (next_slot) — corrige a
@@ -74,6 +88,10 @@ class NexusEviction:
         return _np.array(list(range(self.S)) + self.order, dtype=_np.int64)
 
     def next_slot(self, n_ctx):
+        """Escolhe o slot de escrita. Estacionário: sorteio uniforme (seed fixa)
+        entre os k=32 slots de MENOR score do anel intermediário — a cauda
+        recente R é protegida e os sinks ficam fora do anel (não é amostragem
+        ponderada pelo score; contrato validado no RULER)."""
         # Fase de sinks: slots 0..S-1 sequenciais, fora da ordem de janela
         if n_ctx <= self.S:
             return n_ctx - 1, self.win_ptr
@@ -131,7 +149,10 @@ class NexusEviction:
 
 
 class NexusSalienceEviction(NexusEviction):
-    """Reservoir com piso de saliência — surpresa na chegada + EMA de atenção.
+    """Filtro top-k + sorteio uniforme com piso de saliência — surpresa na
+    chegada + EMA de atenção. Como em NexusEviction, a vítima é sorteada
+    uniformemente entre os k menores scores do anel (NÃO proporcional ao
+    score); aqui o score é o combinado abaixo.
 
     Motivação (ANALISE §20.2): atenção passada mede relevância retrospectiva;
     um token recém-chegado tem atenção zero por definição e é indistinguível
@@ -177,7 +198,8 @@ class NexusSalienceEviction(NexusEviction):
             slot = self.S + len(self.order)
             self.order.append(slot)
             return slot, (self.win_ptr + 1) % self.W
-        # Estacionária: vítima no anel pelo score COMBINADO (EMA + saliência)
+        # Estacionária: vítima = sorteio uniforme entre os k menores scores
+        # COMBINADOS (EMA + saliência) do anel — mesma mecânica do NexusEviction
         ring_size = self.W - self.R
         ring = self.order[:ring_size]
         combined = self._combined()
