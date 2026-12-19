@@ -32,6 +32,75 @@ class TestBPETokenizer:
             BPETokenizer().load_donor_vocab(str(meta))
 
 
+class TestLoadDonorVocab:
+    """Busca no cache HF: apenas o diretório exato do donor, nunca glob global."""
+
+    @staticmethod
+    def _write_hf_tokenizer(home, donor_dir):
+        tokenizers = pytest.importorskip("tokenizers")
+        t = tokenizers.Tokenizer(tokenizers.models.BPE())
+        t.add_tokens(["a", "b"])
+        snap = home / ".cache" / "huggingface" / "hub" / donor_dir / "snapshots" / "s1"
+        snap.mkdir(parents=True)
+        (snap / "tokenizer.json").write_text(t.to_str(), encoding="utf-8")
+
+    @pytest.fixture
+    def fake_home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: home)
+        return home
+
+    def test_exact_donor_selected_from_cache(self, fake_home, tmp_path):
+        self._write_hf_tokenizer(fake_home, "models--Other--Model")
+        meta = tmp_path / "o_meta.json"
+        meta.write_text(
+            '{"donor": "Other/Model", "vocab": {}, "vocab_size": 2, "bos_id": 1, "eos_id": 2}', encoding="utf-8"
+        )
+        tok = BPETokenizer()
+        tok.load_donor_vocab(str(meta))
+        assert tok._hf_tok is not None
+        assert len(tok.vocab) == 2
+
+    def test_other_donor_tokenizer_not_selected(self, fake_home, tmp_path):
+        self._write_hf_tokenizer(fake_home, "models--Other--Model")
+        meta = tmp_path / "x_meta.json"
+        meta.write_text('{"donor": "X/Y", "vocab": {}, "bos_id": 1, "eos_id": 2}', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Vocabulário vazio"):
+            BPETokenizer().load_donor_vocab(str(meta))
+
+    def test_meta_vocab_used_without_hf_cache(self, fake_home, tmp_path):
+        meta = tmp_path / "m_meta.json"
+        meta.write_text('{"donor": "X/Y", "vocab": {"a": 0, "b": 1}, "bos_id": 1, "eos_id": 2}', encoding="utf-8")
+        tok = BPETokenizer()
+        tok.load_donor_vocab(str(meta))
+        assert tok._hf_tok is None
+        assert tok.vocab == {"a": 0, "b": 1}
+        assert tok.id_to_token == {0: "a", 1: "b"}
+
+    def test_hf_vocab_size_mismatch_rejected(self, fake_home, tmp_path):
+        # HF com 2 tokens no diretório exato, mas meta declara vocab_size=49152 e não embute vocab
+        self._write_hf_tokenizer(fake_home, "models--Other--Model")
+        meta = tmp_path / "d_meta.json"
+        meta.write_text(
+            '{"donor": "Other/Model", "vocab": {}, "vocab_size": 49152, "bos_id": 1, "eos_id": 2}', encoding="utf-8"
+        )
+        with pytest.raises(RuntimeError, match="Vocabulário vazio"):
+            BPETokenizer().load_donor_vocab(str(meta))
+
+    def test_incompatible_hf_falls_back_to_meta_vocab(self, fake_home, tmp_path):
+        # HF (2 tokens) incompatível com o vocab embutido (1 token) → usa o meta, _hf_tok=None
+        self._write_hf_tokenizer(fake_home, "models--Other--Model")
+        meta = tmp_path / "f_meta.json"
+        meta.write_text(
+            '{"donor": "Other/Model", "vocab": {"a": 0}, "vocab_size": 99, "bos_id": 1, "eos_id": 2}', encoding="utf-8"
+        )
+        tok = BPETokenizer()
+        tok.load_donor_vocab(str(meta))
+        assert tok._hf_tok is None
+        assert tok.vocab == {"a": 0}
+
+
 def _donor_tok(mapping):
     tok = BPETokenizer()
     tok._trained = True

@@ -12,6 +12,12 @@ Concorrência: um semáforo limita gerações simultâneas (LITTLE_HAWK_MAX_CONC
 padrão 2). Desconexão do cliente cancela a inferência de forma cooperativa.
 Cada requisição usa RNG própria — resultados não interferem entre si.
 
+Serialização: engines com estado mutável compartilhado (MultiLayerEngine com
+evicção nexus/nexus-salience; OnnxEngine com cache interno k_stack/v_stack)
+são serializados por um lock global de geração, em vez de reescrever o
+engine. FIFO NumPy (eviction None) mantém a concorrência real do semáforo.
+/health expõe "serialized" e a evicção efetiva do engine carregado.
+
 Limitação de escopo (intencional, educacional):
 - Modelo é estado global single-process (`_hawk`/`_tok` carregados uma vez no lifespan).
   Não há sharding, replicação ou auth/rate-limit — é demo, não produção.
@@ -25,6 +31,7 @@ import json
 import os
 import queue as _queue_mod
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -33,7 +40,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from engine import get_engine
+from engine import get_engine, is_onnx_enabled
 from engine.engine import MultiLayerEngine
 from runtime.inference import LittleHawkInference, SamplingConfig
 from runtime.tokenizer import BPETokenizer, CORPUS
@@ -48,7 +55,19 @@ _hawk = None
 _tok = None
 _gen_semaphore: asyncio.Semaphore | None = None
 _load_lock = threading.Lock()
+_gen_lock = threading.Lock()  # serializa gerações em engines não thread-safe
 _thread_pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENCY, thread_name_prefix="hawk-gen")
+
+
+def _needs_serial_generation(engine) -> bool:
+    """True se o engine guarda estado mutável compartilhado entre gerações.
+
+    MultiLayerEngine com evicção None (FIFO) mantém o cache local por chamada
+    e é thread-safe; nexus/nexus-salience (engine.eviction + _prev_logits) e
+    OnnxEngine (k_stack/v_stack internos) não — serializá-los evita que
+    requisições concorrentes corrompam umas às outras.
+    """
+    return not (isinstance(engine, MultiLayerEngine) and engine.eviction is None)
 
 
 def _ensure_semaphore() -> asyncio.Semaphore:
@@ -119,6 +138,7 @@ def load_model(weights_path: str | None = None):
                 window_size=508,
                 vocab_size=int(m.get("vocab_size", len(tok.vocab))),
                 eviction=EVICTION,
+                npz_path=weights_path,
             )
             eng.load_weights(weights_path)
         else:
@@ -131,6 +151,13 @@ def load_model(weights_path: str | None = None):
                 window_size=28,
                 vocab_size=len(tok.vocab),
                 eviction=EVICTION,
+                npz_path=DEFAULT_WEIGHTS,
+            )
+        if is_onnx_enabled() and EVICTION != "fifo":
+            warnings.warn(
+                f"ONNX ativo (LITTLE_HAWK_ONNX=1) não implementa a evicção '{EVICTION}' — "
+                "o engine opera em FIFO. Use LITTLE_HAWK_ONNX=0 para aplicar a evicção escolhida.",
+                stacklevel=2,
             )
         _tok = tok
         _hawk = LittleHawkInference(tokenizer=tok, engine=eng)
@@ -163,7 +190,15 @@ def _blocking_stream(
             raise ClientDisconnected()
 
     try:
-        _hawk.generate(prompt, sampling_config=cfg, telemetry=None, on_token=on_token)
+        if _needs_serial_generation(_hawk.engine):
+            with _gen_lock:
+                # Cliente pode ter desconectado/timeout enquanto esperava o lock:
+                # aborta antes do prefill para não segurar o lock à toa.
+                if cancel.is_set():
+                    return
+                _hawk.generate(prompt, sampling_config=cfg, telemetry=None, on_token=on_token)
+        else:
+            _hawk.generate(prompt, sampling_config=cfg, telemetry=None, on_token=on_token)
     except ClientDisconnected:
         pass
     except Exception as e:
@@ -236,12 +271,14 @@ async def _stream_sse(
 
 @app.get("/health")
 async def health():
+    engine = _hawk.engine if _hawk is not None else None
     return {
         "status": "ok",
         "mode": "weights" if os.path.exists(DEFAULT_WEIGHTS) else "demo",
         "max_concurrency": MAX_CONCURRENCY,
         "timeout_secs": TIMEOUT_SECS,
-        "eviction": EVICTION,
+        "eviction": getattr(engine, "eviction_name", "fifo"),
+        "serialized": bool(engine is not None and _needs_serial_generation(engine)),
     }
 
 

@@ -10,10 +10,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 DEMO_WEIGHTS = "/nonexistent/little_hawk_weights.npz"
 os.environ["LITTLE_HAWK_WEIGHTS"] = DEMO_WEIGHTS
+# Pisa o modo do engine na suíte: demo NumPy FIFO, determinístico mesmo em
+# ambiente com LITTLE_HAWK_ONNX/LITTLE_HAWK_EVICTION exportados.
+os.environ["LITTLE_HAWK_EVICTION"] = "fifo"
+os.environ["LITTLE_HAWK_ONNX"] = "0"
+
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 import api.server as api
+from engine import get_engine
+from engine.engine import MultiLayerEngine
 
 
 @pytest.fixture(scope="module")
@@ -35,6 +43,85 @@ def test_health_demo(client):
     body = r.json()
     assert body["status"] == "ok"
     assert body["mode"] == "demo"
+
+
+def _small_engine(**kwargs):
+    return MultiLayerEngine(d_model=32, n_heads=2, n_layers=1, sink_size=2, window_size=4, vocab_size=16, **kwargs)
+
+
+def test_needs_serial_generation_fifo_is_thread_safe():
+    assert api._needs_serial_generation(_small_engine()) is False
+
+
+def test_needs_serial_generation_nexus_is_serialized():
+    assert api._needs_serial_generation(_small_engine(eviction="nexus")) is True
+    assert api._needs_serial_generation(_small_engine(eviction="nexus-salience")) is True
+
+
+def test_needs_serial_generation_unknown_engine_is_serialized():
+    assert api._needs_serial_generation(object()) is True
+
+
+def test_get_engine_accepts_npz_path_without_onnx():
+    eng = get_engine(
+        npz_path="nao_existe.npz", d_model=32, n_heads=2, n_layers=1, sink_size=2, window_size=4, vocab_size=16
+    )
+    assert isinstance(eng, MultiLayerEngine)
+
+
+def test_health_reports_effective_eviction_and_serialization(client):
+    body = client.get("/health").json()
+    assert body["eviction"] == "fifo"
+    assert body["serialized"] is False
+
+
+def test_health_reports_serialized_for_nexus(client, monkeypatch):
+    fake_hawk = SimpleNamespace(engine=_small_engine(eviction="nexus"), generate=lambda *a, **k: None)
+    monkeypatch.setattr(api, "_hawk", fake_hawk)
+    body = client.get("/health").json()
+    assert body["eviction"] == "nexus"
+    assert body["serialized"] is True
+
+
+def test_load_model_passes_weights_path_as_npz_path(tmp_path, monkeypatch):
+    npz = tmp_path / "custom_weights.npz"
+    npz.write_bytes(b"fake")
+    meta = tmp_path / "custom_weights_meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "donor": "X/Y",
+                "d_model": 32,
+                "n_heads": 2,
+                "n_layers": 1,
+                "vocab_size": 16,
+                "vocab": {"<unk>": 0, "a": 1},
+                "bos_id": 0,
+                "eos_id": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    class _FakeEngine:
+        S = W = 0
+        max_cap = 0
+
+        def load_weights(self, path):
+            captured["loaded"] = path
+
+    def _fake_get_engine(**kwargs):
+        captured.update(kwargs)
+        return _FakeEngine()
+
+    monkeypatch.setattr(api, "_hawk", None)
+    monkeypatch.setattr(api, "_tok", None)
+    monkeypatch.setattr(api, "get_engine", _fake_get_engine)
+    monkeypatch.setattr(api, "is_onnx_enabled", lambda: False)
+    api.load_model(str(npz))
+    assert captured["npz_path"] == str(npz)
+    assert captured["loaded"] == str(npz)
 
 
 def test_generate_requires_prompt(client):

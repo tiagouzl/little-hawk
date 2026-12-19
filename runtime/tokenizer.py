@@ -150,44 +150,47 @@ class BPETokenizer:
         for sp in [self.PAD,self.UNK,self.BOS,self.EOS]:text=text.replace(sp,"")
         text=text.replace("Ċ","\n").replace("Ġ"," ").replace(self.SPACE," ")
         return text.strip()
+    @staticmethod
+    def _find_hf_tokenizer(donor):
+        # Busca apenas no diretório exato do donor no cache HF (nunca glob global)
+        import glob
+        from pathlib import Path
+        _donor=str(donor).replace("/","--")
+        return sorted(glob.glob(str(Path.home())+f"/.cache/huggingface/hub/models--{_donor}/**/tokenizer.json",recursive=True))
     def load_donor_vocab(self,meta_path):
-        # Tenta carregar o tokenizer.json do cache do HuggingFace (tokenizers Rust)
-        self._hf_tok=None
-        try:
-            from tokenizers import Tokenizer as HFTok
-            import glob
-            from pathlib import Path
-            with open(meta_path,encoding="utf-8") as _f2:_meta2=json.load(_f2)
-            _donor=_meta2.get("donor","HuggingFaceTB/SmolLM-135M").replace("/","--")
-            # Tenta path exato primeiro, depois busca ampla
-            pattern=str(Path.home())+f"/.cache/huggingface/hub/models--{_donor}/**/tokenizer.json"
-            hits=glob.glob(pattern,recursive=True)
-            if not hits:
-                # Busca ampla — qualquer tokenizer.json no cache HF
-                pattern2=str(Path.home())+"/.cache/huggingface/hub/**/tokenizer.json"
-                all_hits=glob.glob(pattern2,recursive=True)
-                # Filtra pelo nome do modelo (parte após o --)
-                model_name=_donor.split("--")[-1].lower()
-                hits=[h for h in all_hits if model_name in h.lower()]
-            if hits:
-                self._hf_tok=HFTok.from_file(hits[0])
-                # Popula id_to_token para o painel de telemetria
-                hf_vocab=self._hf_tok.get_vocab()
-                self.id_to_token={int(i):str(t) for t,i in hf_vocab.items()}
-                self.vocab=hf_vocab
-        except ImportError:
-            pass
         with open(meta_path,encoding="utf-8") as f:meta=json.load(f)
         self.bos_id=int(meta.get("bos_id",1));self.eos_id=int(meta.get("eos_id",2))
-        # Só usa vocab do meta se o HF tokenizer não foi carregado
-        if not self._hf_tok:
-            raw=meta.get("vocab",{})
+        self._hf_tok=None
+        raw=meta.get("vocab",{})
+        # Tokenizer.json exato do donor no cache HF é a fonte preferida; fallback: vocab embutido no meta
+        hits=self._find_hf_tokenizer(meta.get("donor","HuggingFaceTB/SmolLM-135M"))
+        hf_vocab=None
+        if hits:
+            try:
+                from tokenizers import Tokenizer as HFTok
+                hf=HFTok.from_file(hits[0])
+                # Consistência: compara com o vocab embutido no meta (mesma origem) ou, se vazio,
+                # com vocab_size. Divergência → tokenizer.json estranho/corrompido, descarta.
+                ref=len(raw) if raw else meta.get("vocab_size")
+                if not (isinstance(ref,int) and not isinstance(ref,bool)) or len(hf.get_vocab())==ref:
+                    hf_vocab=hf.get_vocab()
+                    self._hf_tok=hf
+                else:
+                    import warnings
+                    warnings.warn(f"tokenizer.json de '{hits[0]}' tem {len(hf.get_vocab())} tokens != {ref}; usando vocab do meta")
+            except ImportError:
+                pass
+        if hf_vocab:
+            self.vocab=hf_vocab
+            self.id_to_token={int(i):str(t) for t,i in hf_vocab.items()}
+        elif raw:
             self.vocab={str(t):int(i) for t,i in raw.items()}
             self.id_to_token={int(i):str(t) for t,i in self.vocab.items()}
-        if not self.vocab:
+        else:
             raise RuntimeError(
                 f"Vocabulário vazio: '{meta_path}' não embute 'vocab' e o "
-                f"tokenizer.json do doador não está no cache HF. "
+                f"tokenizer.json do doador '{meta.get('donor')}' não está no cache HF "
+                f"(ou é incompatível com o meta). "
                 f"Rode novamente o script de transplant para regenerar o _meta.json.")
         self._trained=True;self._donor_mode=True
     def save(self,path):
