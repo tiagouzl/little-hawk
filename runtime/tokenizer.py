@@ -169,6 +169,8 @@ class BPETokenizer:
             try:
                 from tokenizers import Tokenizer as HFTok
                 hf=HFTok.from_file(hits[0])
+                if hasattr(hf,"compile"):
+                    hf=hf.compile()  # tokenizers>=1.0: get_vocab/encode/decode só no CompiledTokenizer
                 # Consistência: compara com o vocab embutido no meta (mesma origem) ou, se vazio,
                 # com vocab_size. Divergência → tokenizer.json estranho/corrompido, descarta.
                 ref=len(raw) if raw else meta.get("vocab_size")
