@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
-## [Unreleased]
+## [0.9.1] - 2026-12-19
 
 ### 🔧 Correções
 - Speculative: `verify_chunk` ramo estacionário agora persiste o V cache no buffer (antes retornava V stale; divergência real com aceitação ≥1 após `max_cap`). Testes comparam K e V e E2E greedy `speculative_k=4` vs `0`.

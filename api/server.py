@@ -99,7 +99,7 @@ def _app_version() -> str:
 
         return _pkg_version("little-hawk")
     except Exception:
-        return "0.9.0"
+        return "0.9.1"
 
 
 app = FastAPI(title="Little Hawk API", version=_app_version(), lifespan=lifespan)
