@@ -167,7 +167,7 @@ Em termos de performance, NumPy chama OpenBLAS para GEMV, que é o kernel domina
 | SmolLM-135M | 135M | ~330 MB | ~134 ms/token (enchimento) / ~249 ms/token (estacionária, >512) | EN |
 | Qwen2.5-0.5B | 500M | ~900 MB | ~400ms/token (estimado, 1 thread) | EN, PT, ZH, multilíngue |
 
-> Medições de 24/08/2026 pós-correção RoPE (`afa1765`) em Aspire A515-54 (i5-10210U, 1 thread BLAS, `min_p=0.05`, 600 tokens, `OMP=1`) — anteriores às otimizações de 0.9.4/Unreleased (GQA+JIT+prep hoje ficam em ~97–113 ms/token estacionário): pico RSS ~1.28 GB, cache O(1) 70.8 MB, `profile_layer.py` breakdown ~13 ms/camada → ~398 ms/token (30L). Valores oscilam ±60% por thermal throttling — comparar sempre A/B intercalado.
+> Medições de 24/08/2026 pós-correção RoPE (`afa1765`) em Aspire A515-54 (i5-10210U, 1 thread BLAS, `min_p=0.05`, 600 tokens, `OMP=1`) — anteriores às otimizações de 0.9.4/0.9.5 (GQA+JIT+prep hoje ficam em ~97–113 ms/token estacionário): pico RSS ~1.28 GB, cache O(1) 70.8 MB, `profile_layer.py` breakdown ~13 ms/camada → ~398 ms/token (30L). Valores oscilam ±60% por thermal throttling — comparar sempre A/B intercalado.
 
 ---
 
