@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
-## [Unreleased]
+## [0.9.4] - 2026-12-19
 
 ### ⚡ Performance
 - Reperfil pós-otimização de decode (pesos reais, 1 thread): FFN GEMVs são ~0,97 ms/camada (~23% do passo), não ~49%; variantes 2D/fundidas de `ffn`, `_project_qkv` e `_rope_apply` ficaram dentro do ruído e foram descartadas.
