@@ -41,11 +41,22 @@ def _rope_tables(ctx, pos_ctx, pos_q, rope_cos, rope_sin, n_slots):
 
 class LlamaLayer:
     def __init__(self,W_q,W_k,W_v,W_o,rms_attn,gate,up,down,rms_ffn,n_heads,d_k,b_q=None,b_k=None,b_v=None,n_kv_heads=None):
-        self.n_heads=n_heads;self.d_k=d_k;self.n_kv_heads=n_kv_heads or n_heads
+        self.n_heads=n_heads;self.d_k=d_k
+        self.n_kv_heads=n_heads if n_kv_heads is None else int(n_kv_heads)
         if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
             raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
-        if W_k.shape[0]!=self.n_kv_heads*d_k:
-            raise ValueError(f"W_k shape {W_k.shape}: esperado ({self.n_kv_heads*d_k}, in) para n_kv_heads={self.n_kv_heads}")
+        kv_dim=self.n_kv_heads*d_k
+        if W_k.shape[0]!=kv_dim:
+            raise ValueError(f"W_k shape {W_k.shape}: esperado ({kv_dim}, in) para n_kv_heads={self.n_kv_heads}")
+        if W_v.shape[0]!=kv_dim:
+            raise ValueError(f"W_v shape {W_v.shape}: esperado ({kv_dim}, in) para n_kv_heads={self.n_kv_heads}")
+        if W_q.shape[0]!=W_q.shape[1] or W_o.shape!=W_q.shape:
+            raise ValueError(f"W_q {W_q.shape}/W_o {W_o.shape}: esperado matriz quadrada d_model×d_model")
+        if b_q is not None and b_q.shape!=(W_q.shape[0],):
+            raise ValueError(f"b_q shape {b_q.shape}: esperado ({W_q.shape[0]},)")
+        for name,b in (("b_k",b_k),("b_v",b_v)):
+            if b is not None and b.shape!=(kv_dim,):
+                raise ValueError(f"{name} shape {b.shape}: esperado ({kv_dim},) para n_kv_heads={self.n_kv_heads}")
         self.d_model=W_q.shape[0]
         # HF Linear: [out,in] → transpomos para x@W (contiguous para BLAS)
         self.W_q=np.ascontiguousarray(W_q.T);self.W_k=np.ascontiguousarray(W_k.T)

@@ -14,11 +14,18 @@ from runtime.inference import LittleHawkInference
 from runtime.tokenizer import CORPUS, BPETokenizer
 
 
+@pytest.fixture(autouse=True)
+def _clean_gqa_env(monkeypatch):
+    """Isola os testes do env de GQA (default testado é sempre MHA)."""
+    monkeypatch.delenv("LITTLE_HAWK_N_KV_HEADS", raising=False)
+
+
 @pytest.fixture()
 def engine():
     tok = BPETokenizer()
     tok.train(CORPUS, vocab_size=512, verbose=False)
     eng = MultiLayerEngine(d_model=128, n_heads=4, n_layers=2, sink_size=4, window_size=28, vocab_size=len(tok.vocab))
+    assert eng.n_kv_heads == eng.n_heads  # default permanece MHA
     return tok, eng
 
 
@@ -30,7 +37,7 @@ class TestStreamingCache:
         first_id = id(caches[0][0])
         for n_ctx, tid in enumerate(range(200), start=1):  # bem além de max_cap = 32
             _, caches, win_ptr, _ = eng.step(tid % eng.V, caches, win_ptr, n_ctx)
-        assert caches[0][0].shape == (1, eng.n_kv_heads, eng.max_cap, eng.d_k)
+        assert caches[0][0].shape == (1, eng.n_heads, eng.max_cap, eng.d_k)
         assert id(caches[0][0]) == first_id  # mesmos buffers, zero realocação
 
     def test_win_ptr_cycles(self, engine):
@@ -50,39 +57,56 @@ class TestStreamingCache:
         assert np.isfinite(logits).all()
 
     def test_prep_reused_and_need_attn_skips_reorder(self, engine):
-        """Camadas >0 reutilizam prep e não pagam reordenação/telemetria de `at`."""
+        """Camadas >0 reutilizam prep (com tabelas RoPE) e não pagam reordenação/telemetria de `at`."""
         _, eng = engine
         rng = np.random.default_rng(1)
-        _, caches, wp, _ = eng.prefill(rng.integers(0, eng.V, size=40).tolist())
-        n_ctx = 41
         layer = eng.layers[0]
         x = eng.embed[5][np.newaxis, np.newaxis, :]
-        prep = layer._prepare_attend(
-            n_ctx, wp, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, None, eng._rope_cos, eng._rope_sin
-        )
+        cos, sin = eng._rope_cos, eng._rope_sin
+
+        def call(kc, vc, n_ctx, wp, **kw):
+            return layer.attn_step(
+                x,
+                kc,
+                vc,
+                wp,
+                eng.inv_freq,
+                eng.S,
+                eng.W,
+                eng.max_cap,
+                eng.wbi,
+                eng.si,
+                n_ctx,
+                rope_cos=cos,
+                rope_sin=sin,
+                **kw,
+            )
+
+        # Estacionária (ctx permuta todos os slots, ordem natural do cache)
+        _, caches, wp, _ = eng.prefill(rng.integers(0, eng.V, size=40).tolist())
+        n_ctx = 41
+        prep = layer._prepare_attend(n_ctx, wp, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, None, cos, sin)
         kc, vc = caches[0]
-        out1, k1, v1, sm1, at1 = layer.attn_step(
-            x, kc.copy(), vc.copy(), wp, eng.inv_freq, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, n_ctx
-        )
-        out2, k2, v2, sm2, at2 = layer.attn_step(
-            x,
-            kc.copy(),
-            vc.copy(),
-            wp,
-            eng.inv_freq,
-            eng.S,
-            eng.W,
-            eng.max_cap,
-            eng.wbi,
-            eng.si,
-            n_ctx,
-            prep=prep,
-            need_attn=False,
-        )
+        out_ref, *_ = call(kc.copy(), vc.copy(), n_ctx, wp)  # fallback gather + _rope_numpy
+        out1, k1, v1, sm1, at1 = call(kc.copy(), vc.copy(), n_ctx, wp, prep=prep)
+        out2, k2, v2, sm2, at2 = call(kc.copy(), vc.copy(), n_ctx, wp, prep=prep, need_attn=False)
         np.testing.assert_array_equal(out1, out2)
         np.testing.assert_array_equal(k1, k2)
         np.testing.assert_array_equal(v1, v2)
+        np.testing.assert_allclose(out1, out_ref, atol=5e-5, rtol=1e-5)
         assert at1 is not None and sm1 > 0 and sm2 == 0.0 and at2 is None
+
+        # Fill (ctx é prefixo 0..n_ctx-1, fatia sem gather)
+        _, caches_f, wp_f, _ = eng.prefill(rng.integers(0, eng.V, size=10).tolist())
+        n_fill = 11
+        prep_f = layer._prepare_attend(n_fill, wp_f, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, None, cos, sin)
+        kc_f, vc_f = caches_f[0]
+        out_ref_f, *_ = call(kc_f.copy(), vc_f.copy(), n_fill, wp_f)
+        out_f1, *_ = call(kc_f.copy(), vc_f.copy(), n_fill, wp_f, prep=prep_f)
+        out_f2, _, _, sm_f2, at_f2 = call(kc_f.copy(), vc_f.copy(), n_fill, wp_f, prep=prep_f, need_attn=False)
+        np.testing.assert_array_equal(out_f1, out_f2)
+        np.testing.assert_allclose(out_f1, out_ref_f, atol=5e-5, rtol=1e-5)
+        assert sm_f2 == 0.0 and at_f2 is None
 
 
 class TestWeightValidation:
@@ -714,8 +738,22 @@ class TestSpeculativePhaseB:
 class TestGQA:
     """GQA nativo (n_kv_heads < n_heads, opt-in): equivalência ao MHA expandido."""
 
-    def _pair(self):
+    def test_get_engine_rejects_n_kv_heads_on_onnx(self, monkeypatch):
+        import engine as engine_pkg
+
+        monkeypatch.setattr(engine_pkg, "HAS_ONNX", True)
+        monkeypatch.setattr(engine_pkg, "is_onnx_enabled", lambda: True)
+        called = []
+        monkeypatch.setattr(engine_pkg, "OnnxEngine", lambda **kw: called.append(kw) or object())
+        with pytest.raises(RuntimeError, match="n_kv_heads"):
+            engine_pkg.get_engine(n_kv_heads=3)
+        assert called == []
+        assert engine_pkg.get_engine(npz_path="x.npz") is not None
+        assert called == [{"npz_path": "x.npz"}]
+
+    def _pair(self, **extra):
         kw = {"d_model": 128, "n_heads": 4, "n_layers": 2, "sink_size": 4, "window_size": 28, "vocab_size": 512}
+        kw.update(extra)
         gqa = MultiLayerEngine(n_kv_heads=2, **kw)
         mha = MultiLayerEngine(n_kv_heads=4, **kw)  # explícito: imune ao env de GQA
         mha.embed = gqa.embed.copy()
@@ -772,7 +810,74 @@ class TestGQA:
             np.testing.assert_allclose(ak, bk, atol=1e-5)
             np.testing.assert_allclose(av, bv, atol=1e-5)
 
-    def test_load_weights_slices_expanded_kv(self, tmp_path):
+    def test_verify_chunk_fill_equivalent(self):
+        gqa, _ = self._pair()
+        rng = np.random.default_rng(13)
+        _, caches, wp, _ = gqa.prefill(rng.integers(0, gqa.V, size=10).tolist())
+        toks = [int(t) for t in rng.integers(0, gqa.V, size=4)]
+        ca = [(k.copy(), v.copy()) for k, v in caches]
+        seq, n, wpa = [], 10, wp
+        for t in toks:
+            n += 1
+            lg, ca, wpa, _ = gqa.step(t, ca, wpa, n)
+            seq.append(lg[0])
+        cb = [(k.copy(), v.copy()) for k, v in caches]
+        lb, cb, wpb, _ = verify_chunk(gqa, toks, cb, wp, 10)
+        assert wpb == wpa and n <= gqa.max_cap  # continua na fase fill
+        np.testing.assert_allclose(lb, np.array(seq), atol=1e-4, rtol=1e-4)
+        for (ak, av), (bk, bv) in zip(ca, cb):
+            np.testing.assert_allclose(ak, bk, atol=1e-5)
+            np.testing.assert_allclose(av, bv, atol=1e-5)
+
+    @pytest.mark.parametrize("eviction", ["nexus", "nexus-salience"])
+    def test_eviction_equivalent(self, eviction):
+        gqa, mha = self._pair(eviction=eviction)
+        rng = np.random.default_rng(17)
+        ids = rng.integers(0, gqa.V, size=40).tolist()
+        lg, cg, wg, _ = gqa.prefill(ids)
+        lm, cm, wm, _ = mha.prefill(ids)
+        np.testing.assert_allclose(lg, lm, atol=1e-4, rtol=1e-4)
+        assert wg == wm
+        for i in range(24):
+            t = int(rng.integers(0, gqa.V))
+            lg, cg, wg, _ = gqa.step(t, cg, wg, 40 + i + 1)
+            lm, cm, wm, _ = mha.step(t, cm, wm, 40 + i + 1)
+            np.testing.assert_allclose(lg, lm, atol=1e-4, rtol=1e-4)
+        assert wg == wm
+        np.testing.assert_allclose(gqa.eviction.scores, mha.eviction.scores, atol=1e-4)
+
+    def test_layer_validates_kv_shapes(self):
+        from engine.transformer import LlamaLayer
+
+        gqa, _ = self._pair()
+        L = gqa.layers[0]
+
+        def build(**over):
+            kw = {
+                "W_q": L.W_q.T,
+                "W_k": L.W_k.T,
+                "W_v": L.W_v.T,
+                "W_o": L.W_o.T,
+                "rms_attn": L.rms_attn,
+                "gate": L.gate.T,
+                "up": L.up.T,
+                "down": L.down.T,
+                "rms_ffn": L.rms_ffn,
+                "n_heads": 4,
+                "d_k": 32,
+                "n_kv_heads": 2,
+            }
+            kw.update(over)
+            return LlamaLayer(**kw)
+
+        build()
+        with pytest.raises(ValueError, match="W_v"):
+            build(W_v=L.W_q.T)
+        with pytest.raises(ValueError, match="b_k"):
+            build(b_k=np.zeros(128, np.float32))
+
+    @pytest.mark.parametrize("expanded", [True, False], ids=["expanded", "native"])
+    def test_load_weights_slices_expanded_kv(self, tmp_path, expanded):
         gqa, _ = self._pair()
         path = str(tmp_path / "gqa.npz")
         pkg = {
@@ -794,12 +899,13 @@ class TestGQA:
                 pkg[f"L{i}_{n}"] = np.ascontiguousarray(a.T if a.ndim == 2 else a, dtype=np.float32)
             for n in ("W_k", "W_v"):
                 a = getattr(L, n)  # [in, n_kv*d_k]
-                exp = np.repeat(a.reshape(L.d_model, 2, 32), 2, axis=1).reshape(L.d_model, 128)
-                pkg[f"L{i}_{n}"] = np.ascontiguousarray(exp.T, dtype=np.float32)
+                if expanded:
+                    a = np.repeat(a.reshape(L.d_model, 2, 32), 2, axis=1).reshape(L.d_model, 128)
+                pkg[f"L{i}_{n}"] = np.ascontiguousarray(a.T, dtype=np.float32)
             bk = np.arange(64, dtype=np.float32) * 0.01 + i
             bv = np.arange(64, dtype=np.float32) * -0.02 + i
-            pkg[f"L{i}_b_k"] = np.repeat(bk.reshape(2, 32), 2, axis=0).reshape(-1)
-            pkg[f"L{i}_b_v"] = np.repeat(bv.reshape(2, 32), 2, axis=0).reshape(-1)
+            pkg[f"L{i}_b_k"] = np.repeat(bk.reshape(2, 32), 2, axis=0).reshape(-1) if expanded else bk
+            pkg[f"L{i}_b_v"] = np.repeat(bv.reshape(2, 32), 2, axis=0).reshape(-1) if expanded else bv
             biases.append((bk, bv))
         np.savez(path, **pkg)
         kw = {"d_model": 128, "n_heads": 4, "n_layers": 2, "sink_size": 4, "window_size": 28, "vocab_size": 512}
@@ -819,3 +925,8 @@ class TestGQA:
         monkeypatch.delenv("LITTLE_HAWK_N_KV_HEADS")
         with pytest.raises(ValueError, match="n_kv_heads"):
             MultiLayerEngine(d_model=128, n_heads=4, n_kv_heads=3)
+        with pytest.raises(ValueError, match="n_kv_heads"):
+            MultiLayerEngine(d_model=128, n_heads=4, n_kv_heads=0)
+        monkeypatch.setenv("LITTLE_HAWK_N_KV_HEADS", "0")
+        with pytest.raises(ValueError, match="n_kv_heads"):
+            MultiLayerEngine(d_model=128, n_heads=4)

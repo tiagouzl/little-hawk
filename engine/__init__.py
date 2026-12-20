@@ -25,6 +25,11 @@ def get_engine(*args, **kwargs):
     """
     npz_path = kwargs.pop("npz_path", "little_hawk_weights.npz")
     if HAS_ONNX and is_onnx_enabled():
+        if kwargs.get("n_kv_heads") is not None:
+            raise RuntimeError(
+                "GQA nativo (n_kv_heads) não é suportado pelo backend ONNX; "
+                "desative LITTLE_HAWK_ONNX para usar o caminho NumPy"
+            )
         # Usa cache 512 com position freeze validado (engine/torch_model.py:53)
         return OnnxEngine(npz_path=npz_path)
     eviction = kwargs.pop("eviction", None)
