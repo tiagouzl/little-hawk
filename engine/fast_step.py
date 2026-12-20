@@ -18,6 +18,8 @@ from engine.jit_kernels import _jit_rms_norm, _jit_silu_mul, _rope_numpy
 
 def fast_step(engine, token_id, caches, win_ptr, n_ctx):
     """Versão inlined de MultiLayerEngine.step — sem chamadas por camada."""
+    if getattr(engine, "n_kv_heads", engine.n_heads) != engine.n_heads:
+        raise NotImplementedError("fast_step (POC) não suporta GQA nativo; use engine.step")
     # locals binding para evitar attr lookup no loop
     layers = engine.layers
     inv_freq = engine.inv_freq

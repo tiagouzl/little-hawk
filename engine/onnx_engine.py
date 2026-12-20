@@ -39,6 +39,11 @@ class OnnxEngine:
     def __init__(self, npz_path="little_hawk_weights.npz", onnx_path="/tmp/little_hawk_full_30L.onnx"):
         if not HAS_ORT or not HAS_TORCH:
             raise RuntimeError("onnxruntime/torch não instalados — `pip install -e '.[onnx]'`")
+        if os.getenv("LITTLE_HAWK_N_KV_HEADS"):
+            raise RuntimeError(
+                "GQA nativo (LITTLE_HAWK_N_KV_HEADS) não é suportado pelo backend ONNX; "
+                "desative LITTLE_HAWK_ONNX para usar o caminho NumPy"
+            )
         # NÃO reusar exports antigos de /tmp: grafo pode ser de versão anterior
         # do torch_model (ex.: win_ctx linear sem circular) e divergir no step 513
         self.npz_path = npz_path

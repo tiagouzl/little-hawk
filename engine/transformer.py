@@ -5,9 +5,35 @@ import math
 import numpy as np
 from .jit_kernels import _jit_rms_norm, _jit_silu_mul, _rope_numpy, _rope_apply
 
+def _gqa_split(t, n_kv):
+    """(B,H,...) → (B,n_kv,H/n_kv,...): grupos contíguos, como o `np.repeat` do transplante."""
+    return t.reshape(t.shape[0], n_kv, t.shape[1] // n_kv, *t.shape[2:])
+
+
+def _attn_scores(q, k, n_kv):
+    """q (B,H,P,D), k (B,n_kv,L,D) → (B,H,P,L) sem expandir K em memória."""
+    if n_kv == q.shape[1]:
+        return q @ k.transpose(0, 1, 3, 2)
+    return (_gqa_split(q, n_kv)[..., None, :] @ k.transpose(0, 1, 3, 2)[:, :, None, None]
+            ).reshape(q.shape[0], q.shape[1], q.shape[2], k.shape[2])
+
+
+def _attn_mix(at, v, n_kv):
+    """at (B,H,P,L), v (B,n_kv,L,D) → (B,H,P,D) sem expandir V em memória."""
+    if n_kv == at.shape[1]:
+        return at @ v
+    return (_gqa_split(at, n_kv)[..., None, :] @ v[:, :, None, None]
+            ).reshape(at.shape[0], at.shape[1], at.shape[2], v.shape[3])
+
+
 class LlamaLayer:
-    def __init__(self,W_q,W_k,W_v,W_o,rms_attn,gate,up,down,rms_ffn,n_heads,d_k,b_q=None,b_k=None,b_v=None):
-        self.n_heads=n_heads;self.d_k=d_k;self.d_model=W_q.shape[0]
+    def __init__(self,W_q,W_k,W_v,W_o,rms_attn,gate,up,down,rms_ffn,n_heads,d_k,b_q=None,b_k=None,b_v=None,n_kv_heads=None):
+        self.n_heads=n_heads;self.d_k=d_k;self.n_kv_heads=n_kv_heads or n_heads
+        if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
+            raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
+        if W_k.shape[0]!=self.n_kv_heads*d_k:
+            raise ValueError(f"W_k shape {W_k.shape}: esperado ({self.n_kv_heads*d_k}, in) para n_kv_heads={self.n_kv_heads}")
+        self.d_model=W_q.shape[0]
         # HF Linear: [out,in] → transpomos para x@W (contiguous para BLAS)
         self.W_q=np.ascontiguousarray(W_q.T);self.W_k=np.ascontiguousarray(W_k.T)
         self.W_v=np.ascontiguousarray(W_v.T);self.W_o=np.ascontiguousarray(W_o.T)
@@ -27,8 +53,8 @@ class LlamaLayer:
         if self.b_k is not None:_k=_k+self.b_k
         if self.b_v is not None:_v=_v+self.b_v
         q=_q.reshape(B,1,self.n_heads,self.d_k).transpose(0,2,1,3)
-        k=_k.reshape(B,1,self.n_heads,self.d_k).transpose(0,2,1,3)
-        v=_v.reshape(B,1,self.n_heads,self.d_k).transpose(0,2,1,3)
+        k=_k.reshape(B,1,self.n_kv_heads,self.d_k).transpose(0,2,1,3)
+        v=_v.reshape(B,1,self.n_kv_heads,self.d_k).transpose(0,2,1,3)
         return q, k, v
 
     def _write_cache(self, k, v, k_cache, v_cache, n_ctx, win_ptr, S, slot_override):
@@ -86,9 +112,9 @@ class LlamaLayer:
         else:
             qr=_rope_apply(q,rope_cos[pos_q],rope_sin[pos_q])
             kr=_rope_apply(kc,cos_k,sin_k)
-        sc=(qr@kr.transpose(0,1,3,2))/math.sqrt(self.d_k)
+        sc=_attn_scores(qr,kr,self.n_kv_heads)/math.sqrt(self.d_k)
         sc=sc-sc.max(axis=-1,keepdims=True);at=np.exp(sc);at/=at.sum(axis=-1,keepdims=True)
-        out=(at@vc).transpose(0,2,1,3).reshape(B,1,self.d_model)@self.W_o
+        out=_attn_mix(at,vc,self.n_kv_heads).transpose(0,2,1,3).reshape(B,1,self.d_model)@self.W_o
         if reorder: at=at[...,ctx]
         return out, float(at[:,:,0,0].mean()*100), at
 

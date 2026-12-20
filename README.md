@@ -378,6 +378,14 @@ LITTLE_HAWK_JIT=1 python scripts/benchmark_latency.py --weights little_hawk_weig
 
 > Nota de performance (medido em `engine/jit_kernels.py:1`): em decode batch-1 o ganho de JIT em RMSNorm/SwiGLU é nulo (~2% do passo); já a RoPE sobre o KV cache por camada (`_jit_rope_apply`, fused, bit-idêntico) é ~8–9× mais rápida que NumPy puro. Com pesos reais, 1 thread BLAS e `LITTLE_HAWK_JIT=1`, o passo estacionário cai ~1,5× (165,7 → 109,9 ms/token no A/B intercalado). JIT mantido como extra opcional opt-in.
 
+GQA nativo também é **opt-in** (default = MHA, comportamento inalterado):
+
+```bash
+LITTLE_HAWK_N_KV_HEADS=3 LITTLE_HAWK_JIT=1 python -m cli.main infer --weights little_hawk_weights.npz --prompt "hello world"
+```
+
+> Medido com os pesos SmolLM-135M, 1 thread e A/B intercalado do passo estacionário: **164,9 → 114,2 ms/token (1,47×)** sem JIT e **117,7 → 99,1 ms/token (1,19×)** com `LITTLE_HAWK_JIT=1`. O cache K/V encolhe para `(1, n_kv_heads, 512, 64)`, a RoPE roda só nas cabeças KV e a atenção agrupa o matmul sem expandir K/V; `load_weights` fatia os pesos K/V expandidos pelo transplante. Equivalente ao MHA expandido (~1e-5 nos logits; `tests/test_equivalence.py` contra o HF passa com `LITTLE_HAWK_N_KV_HEADS=3`). O backend ONNX não suporta a flag.
+
 Teste estendido de contexto longo (>512 tokens, exercita position freeze):
 
 ```bash

@@ -23,6 +23,7 @@ import math
 import numpy as np
 
 from .jit_kernels import _jit_rms_norm, _jit_silu_mul, _rope_numpy
+from .transformer import _attn_mix, _attn_scores
 
 
 def can_verify(engine, n_ctx, k):
@@ -89,9 +90,10 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
             _q = _q + layer.b_q
             _kk = _kk + layer.b_k
             _vv = _vv + layer.b_v
+        n_kv = getattr(layer, "n_kv_heads", layer.n_heads)
         q = _q.reshape(1, k, layer.n_heads, layer.d_k).transpose(0, 2, 1, 3)
-        kk = _kk.reshape(1, k, layer.n_heads, layer.d_k).transpose(0, 2, 1, 3)
-        vv = _vv.reshape(1, k, layer.n_heads, layer.d_k).transpose(0, 2, 1, 3)
+        kk = _kk.reshape(1, k, n_kv, layer.d_k).transpose(0, 2, 1, 3)
+        vv = _vv.reshape(1, k, n_kv, layer.d_k).transpose(0, 2, 1, 3)
 
         if stationary:
             # write-per-query replica a ordem temporal do step(): t_j é escrito
@@ -109,16 +111,16 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
                 v_win[:, :, si : si + 1, :] = vv[:, :, j : j + 1, :]  # valor fresco p/ esta query
                 qr_j = _rope_numpy(q[:, :, j : j + 1, :], pos_q[j : j + 1], engine.inv_freq)
                 kr_j = _rope_numpy(kc[:, :, S:, :], rankings[j], engine.inv_freq)
-                sc_win = (qr_j @ kr_j.transpose(0, 1, 3, 2)) / math.sqrt(layer.d_k)
+                sc_win = _attn_scores(qr_j, kr_j, n_kv) / math.sqrt(layer.d_k)
                 # sinks também recebem RoPE (posições 0..S-1); só a posição 0 é identidade
                 ks_rope = _rope_numpy(kc[:, :, :S, :], pos_sink, engine.inv_freq)
-                sk = (qr_j @ ks_rope.transpose(0, 1, 3, 2)) / math.sqrt(layer.d_k)
+                sk = _attn_scores(qr_j, ks_rope, n_kv) / math.sqrt(layer.d_k)
                 sc_rows.append(np.concatenate([sk, sc_win], axis=-1))
                 v_rows.append(np.concatenate([v_sink, v_win.copy()], axis=2))
             sc = np.concatenate(sc_rows, axis=2)  # [1,H,k,S+W]
             at = np.exp(sc - sc.max(axis=-1, keepdims=True))
             at /= at.sum(axis=-1, keepdims=True)
-            out_rows = [at[:, :, j : j + 1, :] @ v_rows[j] for j in range(k)]
+            out_rows = [_attn_mix(at[:, :, j : j + 1, :], v_rows[j], n_kv) for j in range(k)]
             out = np.concatenate(out_rows, axis=2).transpose(0, 2, 1, 3).reshape(1, k, engine.d_model) @ layer.W_o
         else:
             kc[:, :, cand_slots, :] = kk  # fill: máscara explícita
@@ -127,11 +129,11 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
             vc_sel = vc[:, :, ctx, :]
             qr = _rope_numpy(q, pos_q, engine.inv_freq)
             kr = _rope_numpy(kc_sel, np.concatenate([pos_sink, pos_win]), engine.inv_freq)
-            sc = (qr @ kr.transpose(0, 1, 3, 2)) / math.sqrt(layer.d_k)
+            sc = _attn_scores(qr, kr, n_kv) / math.sqrt(layer.d_k)
             sc = np.where(allow[None, None], sc, np.float32(-np.inf))
             at = np.exp(sc - sc.max(axis=-1, keepdims=True))
             at /= at.sum(axis=-1, keepdims=True)
-            out = (at @ vc_sel).transpose(0, 2, 1, 3).reshape(1, k, engine.d_model) @ layer.W_o
+            out = _attn_mix(at, vc_sel, n_kv).transpose(0, 2, 1, 3).reshape(1, k, engine.d_model) @ layer.W_o
 
         x = x + out
         x = x + layer.ffn(x)

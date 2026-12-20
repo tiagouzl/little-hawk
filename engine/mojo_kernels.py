@@ -26,6 +26,7 @@ import os
 import numpy as np
 
 from .jit_kernels import _rope_numpy as _rope
+from .transformer import _attn_mix, _attn_scores
 
 HAS_MOJO = False
 if os.getenv("LITTLE_HAWK_MOJO_PREFILL") == "1":
@@ -57,18 +58,19 @@ def _prefill_layer_forward_numpy(x, layer, pos, inv_freq, causal, T, n_heads, d_
         _q = _q + layer.b_q
         _k = _k + layer.b_k
         _v = _v + layer.b_v
+    n_kv = getattr(layer, "n_kv_heads", n_heads)
     q = _q.reshape(1, T, n_heads, d_k).transpose(0, 2, 1, 3)
-    k = _k.reshape(1, T, n_heads, d_k).transpose(0, 2, 1, 3)
-    v = _v.reshape(1, T, n_heads, d_k).transpose(0, 2, 1, 3)
+    k = _k.reshape(1, T, n_kv, d_k).transpose(0, 2, 1, 3)
+    v = _v.reshape(1, T, n_kv, d_k).transpose(0, 2, 1, 3)
 
     qr = _rope(q, pos, inv_freq)
     kr = _rope(k, pos, inv_freq)
-    sc = (qr @ kr.transpose(0, 1, 3, 2)) / math.sqrt(d_k)
+    sc = _attn_scores(qr, kr, n_kv) / math.sqrt(d_k)
     sc = np.where(causal, sc, np.float32(-np.inf))
     sc = sc - sc.max(axis=-1, keepdims=True)
     at = np.exp(sc)
     at /= at.sum(axis=-1, keepdims=True)
-    out = (at @ v).transpose(0, 2, 1, 3).reshape(1, T, d_model) @ layer.W_o
+    out = _attn_mix(at, v, n_kv).transpose(0, 2, 1, 3).reshape(1, T, d_model) @ layer.W_o
 
     x = x + out
     x = x + layer.ffn(x)

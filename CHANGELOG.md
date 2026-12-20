@@ -8,6 +8,7 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 - Reperfil pós-otimização de decode (pesos reais, 1 thread): FFN GEMVs são ~0,97 ms/camada (~23% do passo), não ~49%; variantes 2D/fundidas de `ffn`, `_project_qkv` e `_rope_apply` ficaram dentro do ruído e foram descartadas.
 - JIT opt-in (`LITTLE_HAWK_JIT=1`): novo `_jit_rope_apply` funde a RoPE com tabela cos/sin em um laço Numba bit-idêntico à versão NumPy (~8–9× mais rápido: 1,48 → 0,17 ms por 1×9×512×64). A/B intercalado do `step` estacionário com pesos reais: **165,7 → 109,9 ms/token (~1,51×)**.
 - README e docstring do `jit_kernels.py` atualizados com o perfil novo.
+- GQA nativo opt-in (`LITTLE_HAWK_N_KV_HEADS=3` ou `MultiLayerEngine(n_kv_heads=3)`): cache K/V vira `(1, n_kv_heads, max_cap, d_k)`, a RoPE roda só nas cabeças KV e a atenção faz matmul agrupado sem expandir K/V em memória; `load_weights` fatia K/V expandidos pelo transplante na ordem do `np.repeat` (aceita também K/V já nativos). Equivalência ao MHA expandido: logits diff máx ~1,7e-5 após 80 steps com pesos reais, `tests/test_equivalence.py` contra HF passa, `prefill` e `verify_chunk` cobertos por testes. A/B intercalado do `step` estacionário (pesos reais, 1 thread): **164,9 → 114,2 ms/token (1,47×)** sem JIT e **117,7 → 99,1 ms/token (1,19×)** com `LITTLE_HAWK_JIT=1`; `_attend` por token 94,3 → 45,8 ms (sem JIT) e 41,2 → 30,0 ms (com JIT). Default continua MHA; `fast_step` e o backend ONNX rejeitam a flag explicitamente.
 
 ## [0.9.3] - 2026-12-19
 

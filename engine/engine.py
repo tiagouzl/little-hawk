@@ -1,6 +1,8 @@
 """
 engine/engine.py — MultiLayerEngine para Little Hawk
 """
+import os
+
 import numpy as np
 from .transformer import LlamaLayer
 from .mojo_kernels import prefill_layer_forward
@@ -11,8 +13,14 @@ from .mojo_kernels import prefill_layer_forward
 class MultiLayerEngine:
     supports_verify_chunk = True  # opt-in para speculative (engine/speculative.py)
 
-    def __init__(self,d_model=128,n_heads=4,n_layers=2,sink_size=4,window_size=28,vocab_size=512,rope_base=10000.0,seed=42,eviction="fifo"):
+    def __init__(self,d_model=128,n_heads=4,n_layers=2,sink_size=4,window_size=28,vocab_size=512,rope_base=10000.0,seed=42,eviction="fifo",n_kv_heads=None):
+        if n_kv_heads is None and os.getenv("LITTLE_HAWK_N_KV_HEADS"):
+            n_kv_heads = int(os.environ["LITTLE_HAWK_N_KV_HEADS"])
+        self._n_kv_heads_req = n_kv_heads  # None = MHA clássico; load_weights resolve vs meta
         self.d_model=d_model;self.n_heads=n_heads;self.d_k=d_model//n_heads
+        self.n_kv_heads=n_kv_heads or n_heads
+        if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
+            raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
         self.n_layers=n_layers;self.S=sink_size;self.W=window_size
         self.max_cap=sink_size+window_size;self.V=vocab_size;self.bos_id=1;self.eos_id=2
         self.eviction_name = eviction
@@ -35,14 +43,14 @@ class MultiLayerEngine:
             inter=d_model*4
             self.layers.append(LlamaLayer(
                 W_q=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
-                W_k=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
-                W_v=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
+                W_k=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
+                W_v=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
                 W_o=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
                 rms_attn=np.ones(d_model,np.float32),
                 gate=rng.normal(0,s,(inter,d_model)).astype(np.float32),
                 up=rng.normal(0,s,(inter,d_model)).astype(np.float32),
                 down=rng.normal(0,s,(d_model,inter)).astype(np.float32),
-                rms_ffn=np.ones(d_model,np.float32),n_heads=n_heads,d_k=d_model//n_heads))
+                rms_ffn=np.ones(d_model,np.float32),n_heads=n_heads,d_k=self.d_k,n_kv_heads=self.n_kv_heads))
         self._init_rope(rope_base);self._init_idx()
     def _init_rope(self,base):
         i=np.arange(0,self.d_k,2,dtype=np.float32);self.inv_freq=1.0/(base**(i/self.d_k))
@@ -58,6 +66,10 @@ class MultiLayerEngine:
         self.d_k=self.d_model//self.n_heads;self.n_layers=int(data["_meta_n_layers"])
         self.V=int(data["_meta_vocab_size"]);self.bos_id=int(data["_meta_bos_id"])
         self.eos_id=int(data["_meta_eos_id"]);rope_base=float(data["_meta_rope_base"])
+        req = self._n_kv_heads_req
+        self.n_kv_heads = self.n_heads if req is None else int(req)
+        if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
+            raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
         self.embed=data["embed"].astype(np.float32)
         lm=data["lm_head"].astype(np.float32)   # [V,d] como salvo pelo transplant
         self.W_lm=lm.T                          # [d,V] mantido p/ compatibilidade
@@ -66,13 +78,27 @@ class MultiLayerEngine:
         # ── Validação de integridade: chaves presentes + shapes coerentes ────
         expected={"embed":(self.V,self.d_model),"lm_head":(self.V,self.d_model),
                   "norm_w":(self.d_model,)}
+        errs=[]
         for i in range(self.n_layers):
-            expected.update({f"L{i}_W_{n}":(self.d_model,self.d_model) for n in "qkvo"})
+            expected.update({f"L{i}_W_{n}":(self.d_model,self.d_model) for n in "qo"})
+            for n in ("W_k","W_v"):
+                if f"L{i}_{n}" not in data:
+                    errs.append(f"ausente: L{i}_{n}")
+                elif tuple(data[f"L{i}_{n}"].shape) not in (
+                    (self.d_model,self.d_model),
+                    (self.n_kv_heads*self.d_k,self.d_model),
+                ):
+                    errs.append(f"L{i}_{n}: shape {tuple(data[f'L{i}_{n}'].shape)} ≠ esperado "
+                                f"({self.d_model},{self.d_model}) ou ({self.n_kv_heads*self.d_k},{self.d_model})")
             expected.update({f"L{i}_rms_{n}":(self.d_model,) for n in ("attn","ffn")})
             expected.update({f"L{i}_{n}":None for n in ("gate","up","down")})
             for n in ("b_q","b_k","b_v"):
-                if f"L{i}_{n}" in data:expected[f"L{i}_{n}"]=(self.d_model,)
-        errs=[]
+                if f"L{i}_{n}" not in data:continue
+                if n=="b_q":
+                    expected[f"L{i}_{n}"]=(self.d_model,)
+                elif tuple(data[f"L{i}_{n}"].shape) not in ((self.d_model,),(self.n_kv_heads*self.d_k,)):
+                    errs.append(f"L{i}_{n}: shape {tuple(data[f'L{i}_{n}'].shape)} ≠ esperado "
+                                f"({self.d_model},) ou ({self.n_kv_heads*self.d_k},)")
         for key,shape in expected.items():
             if key not in data:errs.append(f"ausente: {key}");continue
             if shape is None:continue
@@ -95,12 +121,15 @@ class MultiLayerEngine:
             bk=data[f"L{i}_b_k"].astype(np.float32) if f"L{i}_b_k" in keys else None
             bv=data[f"L{i}_b_v"].astype(np.float32) if f"L{i}_b_v" in keys else None
             self.layers.append(LlamaLayer(
-                W_q=data[f"L{i}_W_q"].astype(np.float32),W_k=data[f"L{i}_W_k"].astype(np.float32),
-                W_v=data[f"L{i}_W_v"].astype(np.float32),W_o=data[f"L{i}_W_o"].astype(np.float32),
+                W_q=data[f"L{i}_W_q"].astype(np.float32),W_k=self._take_kv_heads(data[f"L{i}_W_k"].astype(np.float32)),
+                W_v=self._take_kv_heads(data[f"L{i}_W_v"].astype(np.float32)),W_o=data[f"L{i}_W_o"].astype(np.float32),
                 rms_attn=data[f"L{i}_rms_attn"].astype(np.float32),
                 gate=data[f"L{i}_gate"].astype(np.float32),up=data[f"L{i}_up"].astype(np.float32),
                 down=data[f"L{i}_down"].astype(np.float32),rms_ffn=data[f"L{i}_rms_ffn"].astype(np.float32),
-                n_heads=self.n_heads,d_k=self.d_k,b_q=bq,b_k=bk,b_v=bv))
+                n_heads=self.n_heads,d_k=self.d_k,b_q=bq,
+                b_k=self._take_kv_heads(bk) if bk is not None else None,
+                b_v=self._take_kv_heads(bv) if bv is not None else None,
+                n_kv_heads=self.n_kv_heads))
         self._init_rope(rope_base);self._init_idx()
         # Re-inicializa evicção com novo S/W se necessário (ex: demo 28 → real 508)
         if self.eviction_name == "nexus":
@@ -110,8 +139,16 @@ class MultiLayerEngine:
             from .eviction import NexusSalienceEviction
             self.eviction = NexusSalienceEviction(S=self.S, W=self.W, seed=42)
           # Removido print direto para manter núcleo limpo
+    def _take_kv_heads(self, w):
+        """Fatia K/V expandidos pelo transplante (np.repeat por grupo) para n_kv_heads nativo."""
+        if w.shape[0] == self.n_kv_heads * self.d_k:
+            return np.ascontiguousarray(w)
+        g = self.n_heads // self.n_kv_heads
+        return np.ascontiguousarray(w.reshape(self.n_kv_heads, g, -1)[:, 0].reshape(
+            (self.n_kv_heads * self.d_k,) + w.shape[1:]))
+
     def init_cache(self):
-        sh=(1,self.n_heads,self.max_cap,self.d_k)
+        sh=(1,self.n_kv_heads,self.max_cap,self.d_k)
         # Política de evicção reseta junto — evita contaminação entre gerações
         if self.eviction is not None and hasattr(self.eviction, "reset"):
             self.eviction.reset()
