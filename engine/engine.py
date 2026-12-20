@@ -46,6 +46,10 @@ class MultiLayerEngine:
         self._init_rope(rope_base);self._init_idx()
     def _init_rope(self,base):
         i=np.arange(0,self.d_k,2,dtype=np.float32);self.inv_freq=1.0/(base**(i/self.d_k))
+        # Tabela de cos/sin por posição (0..max_cap-1): evita recalcular trig
+        # e concatenar as metades a cada camada/token no decode.
+        ang=np.outer(np.arange(self.max_cap,dtype=np.float32),self.inv_freq)
+        self._rope_cos=np.cos(ang);self._rope_sin=np.sin(ang)
     def _init_idx(self):
         self.wbi=np.arange(self.W,dtype=np.int64);self.si=np.arange(self.S,dtype=np.int64)
     def load_weights(self,path):
@@ -146,7 +150,8 @@ class MultiLayerEngine:
             res = layer.attn_step(x,kc,vc,win_ptr,self.inv_freq,
                                           self.S,self.W,self.max_cap,
                                           self.wbi,self.si,n_ctx,
-                                          slot_override=slot_override,ctx_override=ctx_override)
+                                          slot_override=slot_override,ctx_override=ctx_override,
+                                          rope_cos=self._rope_cos,rope_sin=self._rope_sin)
             # Compat: attn_step agora retorna 5 valores (out, kc, vc, sm, at); antigos retornavam 4
             if len(res) == 5:
                 ao,kc,vc,sm,at = res

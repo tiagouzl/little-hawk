@@ -2,6 +2,14 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### ⚡ Performance
+- Decode estacionário: RoPE usa tabela de cos/sin pré-computada (`_init_rope`, posições `0..max_cap-1`) e `_rope_apply` aplica as duas metades direto, sem recalcular sin/cos nem concatenar por camada/token. Valores bit-idênticos a `_rope_numpy`.
+- Atenção atende na ordem natural do cache quando `ctx` cobre todos os slots (estacionária) ou é prefixo contíguo (fill), eliminando o gather de K e V; `at` volta em ordem `ctx` para preservar os scores da evicção. Testes cobrem FIFO e Nexus (logits/caches/scores equivalentes ao caminho antigo).
+- Medido com pesos reais (`little_hawk_weights.npz`), A/B intercalado, 1 thread BLAS: `engine.step` estacionário **173,9 → 142,3 ms/token** (5,75 → 7,03 tok/s, **1,22×**); `attn_step` isolado 4,38 → 3,17 ms/camada (1,38×). Diferença máxima de logits ~8,7e-4 com argmax idêntico.
+- Docstring de `engine/jit_kernels.py` corrigida: no decode real o lm_head era ~7% do passo estacionário, não ~75%.
+
 ## [0.9.1] - 2026-12-19
 
 ### 🔧 Correções

@@ -3,7 +3,7 @@ engine/transformer.py — LlamaLayer para Little Hawk
 """
 import math
 import numpy as np
-from .jit_kernels import _jit_rms_norm, _jit_silu_mul, _rope_numpy
+from .jit_kernels import _jit_rms_norm, _jit_silu_mul, _rope_numpy, _rope_apply
 
 class LlamaLayer:
     def __init__(self,W_q,W_k,W_v,W_o,rms_attn,gate,up,down,rms_ffn,n_heads,d_k,b_q=None,b_k=None,b_v=None):
@@ -61,20 +61,42 @@ class LlamaLayer:
         pos_ctx = np.concatenate([pos_sink, pos_win])
         return ctx, pos_ctx, pos_q
 
-    def _attend(self, q, k_cache, v_cache, ctx, pos_ctx, pos_q, inv_freq):
+    def _attend(self, q, k_cache, v_cache, ctx, pos_ctx, pos_q, inv_freq, rope_cos=None, rope_sin=None):
         B=1
-        kc=k_cache[:,:,ctx,:];vc=v_cache[:,:,ctx,:]
-        qr=_rope_numpy(q,pos_q,inv_freq);kr=_rope_numpy(kc,pos_ctx,inv_freq)
+        # Com tabela de RoPE, atende na ordem natural do cache quando possível:
+        # fase estacionária (ctx permuta todos os slots) e fill (ctx é prefixo
+        # 0..n_ctx-1) evitam o gather de K e V. A ordem das chaves não muda o
+        # resultado (softmax e soma são permutação-invariantes); at volta em
+        # ordem ctx para preservar o contrato com a evicção.
+        reorder=False
+        if rope_cos is None:
+            kc=k_cache[:,:,ctx,:];vc=v_cache[:,:,ctx,:]
+        elif ctx.size == k_cache.shape[2]:
+            pos_by_slot=np.empty(ctx.size,dtype=np.int64);pos_by_slot[ctx]=pos_ctx
+            cos_k=rope_cos[pos_by_slot];sin_k=rope_sin[pos_by_slot]
+            kc=k_cache;vc=v_cache;reorder=True
+        elif np.array_equal(ctx,np.arange(ctx.size)):
+            kc=k_cache[:,:,:ctx.size,:];vc=v_cache[:,:,:ctx.size,:]
+            cos_k=rope_cos[:ctx.size];sin_k=rope_sin[:ctx.size]
+        else:
+            kc=k_cache[:,:,ctx,:];vc=v_cache[:,:,ctx,:]
+            cos_k=rope_cos[pos_ctx];sin_k=rope_sin[pos_ctx]
+        if rope_cos is None:
+            qr=_rope_numpy(q,pos_q,inv_freq);kr=_rope_numpy(kc,pos_ctx,inv_freq)
+        else:
+            qr=_rope_apply(q,rope_cos[pos_q],rope_sin[pos_q])
+            kr=_rope_apply(kc,cos_k,sin_k)
         sc=(qr@kr.transpose(0,1,3,2))/math.sqrt(self.d_k)
         sc=sc-sc.max(axis=-1,keepdims=True);at=np.exp(sc);at/=at.sum(axis=-1,keepdims=True)
         out=(at@vc).transpose(0,2,1,3).reshape(B,1,self.d_model)@self.W_o
+        if reorder: at=at[...,ctx]
         return out, float(at[:,:,0,0].mean()*100), at
 
-    def attn_step(self,x_t,k_cache,v_cache,win_ptr,inv_freq,S,W,max_cap,wbi,si,n_ctx,slot_override=None,ctx_override=None):
+    def attn_step(self,x_t,k_cache,v_cache,win_ptr,inv_freq,S,W,max_cap,wbi,si,n_ctx,slot_override=None,ctx_override=None,rope_cos=None,rope_sin=None):
         q, k, v = self._project_qkv(x_t)
         k_cache, v_cache, _ = self._write_cache(k, v, k_cache, v_cache, n_ctx, win_ptr, S, slot_override)
         ctx, pos_ctx, pos_q = self._compute_context(n_ctx, win_ptr, S, W, max_cap, wbi, si, ctx_override)
-        out, sm0, at = self._attend(q, k_cache, v_cache, ctx, pos_ctx, pos_q, inv_freq)
+        out, sm0, at = self._attend(q, k_cache, v_cache, ctx, pos_ctx, pos_q, inv_freq, rope_cos, rope_sin)
         return out, k_cache, v_cache, sm0, at
 
     def ffn(self,x):

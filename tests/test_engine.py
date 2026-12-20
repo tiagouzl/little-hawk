@@ -197,6 +197,69 @@ class TestPositionFreeze:
         r2 = _rope_numpy(x, np.array([31], dtype=np.int64), inv_freq)
         np.testing.assert_allclose(r_freeze, r2)
 
+    def test_rope_tables_match_reference(self, engine):
+        from engine.jit_kernels import _rope_apply, _rope_numpy
+
+        _, eng = engine
+        rng = np.random.default_rng(0)
+        x = rng.normal(size=(1, eng.n_heads, eng.max_cap, eng.d_k)).astype(np.float32)
+        pos = np.arange(eng.max_cap, dtype=np.int64)
+        ref = _rope_numpy(x, pos, eng.inv_freq)
+        got = _rope_apply(x, eng._rope_cos, eng._rope_sin)
+        np.testing.assert_array_equal(got, ref)
+        # tabela indexada por posição também cobre ordem permutada de slots
+        perm = rng.permutation(eng.max_cap)
+        rank = np.argsort(perm)
+        ref_perm = _rope_numpy(x[:, :, perm], pos, eng.inv_freq)
+        np.testing.assert_array_equal(_rope_apply(x, eng._rope_cos[rank], eng._rope_sin[rank]), ref_perm[:, :, rank])
+
+    @pytest.mark.parametrize("eviction", ["fifo", "nexus"])
+    def test_stationary_slot_order_matches_gather_path(self, eviction):
+        """Ordem natural do cache (sem gather) == gather na ordem ctx (antigo),
+        inclusive com a permutação de slots do Nexus e a reordenação de `at`."""
+        import copy
+
+        eng = MultiLayerEngine(
+            d_model=128,
+            n_heads=4,
+            n_layers=2,
+            sink_size=4,
+            window_size=28,
+            vocab_size=512,
+            eviction=eviction,
+        )
+        rng = np.random.default_rng(3)
+        caches = eng.init_cache()
+        toks = rng.integers(0, eng.V, size=40).tolist()
+        _, caches, wp, _ = eng.prefill(toks, caches)
+        n_ctx = len(toks)
+        for _ in range(7):  # avança para além de max_cap=32 (estado estacionário)
+            n_ctx += 1
+            _, caches, wp, _ = eng.step(int(rng.integers(0, eng.V)), caches, wp, n_ctx)
+        tok = int(rng.integers(0, eng.V))
+        cos, sin = eng._rope_cos, eng._rope_sin
+        ev_snap = copy.deepcopy(eng.eviction) if eng.eviction is not None else None
+        c_ref = [(k.copy(), v.copy()) for k, v in caches]
+        c_new = [(k.copy(), v.copy()) for k, v in caches]
+
+        eng._rope_cos, eng._rope_sin = None, None  # fallback: gather + _rope_numpy
+        lg_ref, c_ref, wp_ref, sm_ref = eng.step(tok, c_ref, wp, n_ctx + 1)
+        scores_ref = eng.eviction.scores.copy() if ev_snap is not None else None
+        if ev_snap is not None:
+            eng.eviction = copy.deepcopy(ev_snap)
+
+        eng._rope_cos, eng._rope_sin = cos, sin  # caminho novo: ordem de slot
+        lg_new, c_new, wp_new, sm_new = eng.step(tok, c_new, wp, n_ctx + 1)
+
+        assert wp_new == wp_ref and lg_ref.argmax() == lg_new.argmax()
+        np.testing.assert_allclose(lg_new, lg_ref, atol=5e-4, rtol=1e-4)
+        assert abs(sm_new - sm_ref) < 1e-4
+        for (kr, vr), (kn, vn) in zip(c_ref, c_new):
+            np.testing.assert_allclose(kn, kr, atol=1e-5)
+            np.testing.assert_allclose(vn, vr, atol=1e-5)
+        if ev_snap is not None:
+            np.testing.assert_allclose(eng.eviction.scores, scores_ref, atol=1e-5)
+
 
 class TestPrefill:
     def test_prefill_matches_sequential(self, engine):

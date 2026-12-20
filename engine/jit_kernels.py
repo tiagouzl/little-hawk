@@ -1,9 +1,12 @@
 """
 engine/jit_kernels.py — Kernels Numba JIT para aceleração matemática do Little Hawk.
 
-Estado (benchmarks internos): no decode batch-1 os ganhos são NULOS ou negativos
-(RMSNorm/SwiGLU são ~2% do passo; o GEMV do lm_head domina com ~75%). Por isso o
-JIT é OPT-IN: exige numba instalado ([jit]) E a variável LITTLE_HAWK_JIT=1.
+Estado (benchmarks internos): no decode batch-1 os ganhos do JIT são NULOS ou
+negativos (RMSNorm/SwiGLU são ~2% do passo). O que domina o decode real é a
+banda de memória dos pesos e, na fase estacionária, a RoPE sobre todo o KV cache
++ gather de K/V (48% do passo antes da otimização de 2026-12; o GEMV do lm_head
+era só ~7%). Por isso o JIT é OPT-IN: exige numba instalado ([jit]) E a variável
+LITTLE_HAWK_JIT=1.
 Sem numba: fallback VETORIZADO em NumPy puro (mesma assinatura, mesma semântica).
 """
 import math
@@ -67,6 +70,20 @@ else:
     def _jit_silu_mul(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
         """Fallback NumPy vetorizado (sem numba): SiLU(gate) * up."""
         return (gate / (1.0 + np.exp(-gate))) * up
+
+
+def _rope_apply(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+    """RoPE com cos/sin pré-computados por posição (metade d_k, convenção HF).
+
+    cos/sin têm shape (seq, d_k/2) — ou broadcast compatível com x[..., :d_k/2].
+    Evita recalcular sin/cos e concatenar as duas metades a cada camada.
+    """
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    out = np.empty_like(x)
+    out[..., :half] = x1 * cos - x2 * sin
+    out[..., half:] = x2 * cos + x1 * sin
+    return out
 
 
 def _rope_numpy(x: np.ndarray, pos: np.ndarray, inv_freq: np.ndarray) -> np.ndarray:
