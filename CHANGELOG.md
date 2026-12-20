@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### 🔧 Correções
+- Speculative (`verify_chunk`, fase estacionária): a permutação de posições por slot da janela agora é calculada para **todos** os slots a cada passo
+  (`rankings = [S + (win_slots - win_ptr - j - 1) % W ...]`) em vez de só rotacionar um único rank. A query `t_j` via os candidatos anteriores com posição de rotação errada (erro ~1e-2 no toy, ~0,5 nos logits com pesos amplificados e argmax divergente); agora `verify_chunk` concorda com `k` `engine.step()` na ordem de ~1e-7. Testes de equivalência estacionária voltaram a usar tolerância apertada (1e-4) e cobrem pesos amplificados 4×.
+
 ## [0.9.2] - 2026-12-19
 
 ### ⚡ Performance

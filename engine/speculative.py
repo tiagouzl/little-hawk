@@ -61,13 +61,13 @@ def verify_chunk(engine, tokens, caches, win_ptr, n_ctx):
         pos_q = np.full(k, max_cap - 1, dtype=np.int64)  # freeze por token
 
         # NOTA DE EQUIVALÊNCIA (duas sutilezas do sequencial):
-        # 1) o passo de t_i ranqueia a janela com win_ptr corrente (s_i no topo,
-        #    posição S+W-1) → rotação POR QUERY, não única;
-        # 2) a query t_i enxerga o conteúdo STALE dos slots que serão sobrescritos
+        # 1) no passo de t_j, o slot S+r recebe a posição de rank S+((r-win_ptr-j-1)%W);
+        #    K/V são lidos em ordem de slot (não de ctx), logo a RoPE é POR SLOT;
+        # 2) a query t_j enxerga o conteúdo STALE dos slots que serão sobrescritos
         #    pelos candidatos futuros — logo NÃO há máscara: escreve t_j, atende,
         #    avança, replicando a ordem temporal exata do step().
-        rankings = [(engine.wbi + win_ptr + j + 1) % W + S for j in range(k)]
-        pos_rank = np.arange(S, S + W, dtype=np.int64)
+        win_slots = np.arange(W, dtype=np.int64)
+        rankings = [S + (win_slots - win_ptr - j - 1) % W for j in range(k)]
     else:
         # fase fill: posições são absolutas (slot == posição) — rotação única vale
         cand_slots = np.arange(n_ctx, n_ctx + k, dtype=np.int64)

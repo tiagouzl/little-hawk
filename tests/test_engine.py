@@ -496,20 +496,30 @@ class TestVerifyChunk:
         assert wp == 25 and n_ctx > eng.max_cap
         toks, seq_lg, bat_lg, ca, cb, wpa, wpb = self._seq_vs_verify(eng, n_ctx, wp, caches, k=4)
         assert wpb == wpa == (25 + 4) % 28
-        # Contrato de tolerância (medido, não arbitrário): com k=1 o caminho
-        # batched já diverge 1.4e-2 do sequencial por REORDENAÇÃO de ops fp
-        # (rope/matmul/softmax separados p/ sinks×janela). O que speculation
-        # greedy consome é o ARGMAX — exigido exato em todas as posições.
+        # verify_chunk replica exatamente as operações do step; a diferença é só
+        # reordenação fp (~1e-7), não 1e-2. Tolerância apertada: o bug de rankings
+        # (posição da janela rotacionada por rank errado) dava ~1.4e-2 aqui.
         for j in range(len(toks)):
             assert seq_lg[j].argmax() == bat_lg[j].argmax(), f"top-1 divergiu em pos {j}"
-        np.testing.assert_allclose(bat_lg, seq_lg, atol=5e-2, rtol=1e-2)
+        np.testing.assert_allclose(bat_lg, seq_lg, atol=1e-4, rtol=1e-4)
         d = max(np.abs(ca[i][0] - cb[i][0]).max() for i in range(eng.n_layers))
-        assert d < 5e-2, f"cache divergiu: {d}"
-        # V cache deve ser persistido (regressão P0: o ramo estacionário do
-        # verify_chunk não escrevia vc, deixando V stale — diff ~1.0 vs ~1e-2
-        # com o fix; medido 1.1e-2, mesma ordem do K)
+        assert d < 1e-5, f"cache divergiu: {d}"
         dv = max(np.abs(ca[i][1] - cb[i][1]).max() for i in range(eng.n_layers))
-        assert dv < 2e-2, f"cache V divergiu: {dv}"
+        assert dv < 1e-5, f"cache V divergiu: {dv}"
+
+    def test_stationary_equivalence_scaled_weights(self):
+        """Pesos amplificados (4×) tornam o erro de rankings de slots da janela
+        visível nos logits/argmax; regressão do bug corrigido em 2026-12."""
+        eng = MultiLayerEngine(d_model=128, n_heads=4, n_layers=2, sink_size=4, window_size=28, vocab_size=512)
+        for layer in eng.layers:
+            for name in ("W_q", "W_k", "W_v", "W_o", "gate", "up", "down"):
+                getattr(layer, name)[:] *= 4
+        caches, wp, n_ctx = self._setup(eng, n_prefill=32, n_steps=25)
+        toks, seq_lg, bat_lg, ca, cb, wpa, wpb = self._seq_vs_verify(eng, n_ctx, wp, caches, k=4)
+        assert wpb == wpa
+        for j in range(len(toks)):
+            assert seq_lg[j].argmax() == bat_lg[j].argmax(), f"top-1 divergiu em pos {j}"
+        np.testing.assert_allclose(bat_lg, seq_lg, atol=1e-4, rtol=1e-4)
 
     def test_stationary_greedy_equivalence(self):
         """E2E da regressão P0: com V cache persistido, o caminho speculative
