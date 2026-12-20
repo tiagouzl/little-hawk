@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
-## [Unreleased]
+## [0.9.3] - 2026-12-19
 
 ### 🔧 Correções
 - Speculative (`verify_chunk`, fase estacionária): a permutação de posições por slot da janela agora é calculada para **todos** os slots a cada passo
