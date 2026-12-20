@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
-## [Unreleased]
+## [0.9.2] - 2026-12-19
 
 ### ⚡ Performance
 - Decode estacionário: RoPE usa tabela de cos/sin pré-computada (`_init_rope`, posições `0..max_cap-1`) e `_rope_apply` aplica as duas metades direto, sem recalcular sin/cos nem concatenar por camada/token. Valores bit-idênticos a `_rope_numpy`.
