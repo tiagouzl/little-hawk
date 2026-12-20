@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### ⚡ Performance (correção de métrica)
+- Governor de CPU do host (`powersave` vs `performance`) muda o passo estacionário em ~35–40%: com `powersave` o passo registrado era ~97–113 ms/token; com `cpufreq performance` + medição quente o passo GQA=3+JIT fica em **~70 ms/token** (mín 64,5). Todos os benchmarks anteriores (incl. 0.9.5) rodaram com `powersave` — o "gap" de 48–59% do roofline era em boa parte governor, não latência de GEMV.
+- Batch real (B=2–4) medido e **descartado**: o lm_head em B=4 custa ~7,7 ms/seq vs 10,8 ms/seq em B=1 (ganho ~1,3×, não os 1,9–3,6× do roofline) porque o GEMM [B,576]×[576,49152] em BLAS single-thread não entra no regime de streaming de pesos. A alavanca de batch não compensa a refatoração do engine; a frente foi fechada.
+
 ## [0.9.5] - 2026-12-20
 
 ### ⚡ Performance

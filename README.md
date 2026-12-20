@@ -376,7 +376,7 @@ LITTLE_HAWK_JIT=1 python scripts/profile_layer.py   # compara vs NumPy puro
 LITTLE_HAWK_JIT=1 python scripts/benchmark_latency.py --weights little_hawk_weights.npz --tokens 100
 ```
 
-> Nota de performance (medido em `0.9.4`, MHA, `engine/jit_kernels.py:1`): em decode batch-1 o ganho de JIT em RMSNorm/SwiGLU é nulo (~2% do passo); já a RoPE sobre o KV cache por camada (`_jit_rope_apply`, fused, bit-idêntico) é ~8–9× mais rápida que NumPy puro. Com pesos reais, 1 thread BLAS e `LITTLE_HAWK_JIT=1`, o passo estacionário caiu ~1,5× (165,7 → 109,9 ms/token no A/B intercalado). Com GQA=3 + otimizações posteriores, o passo estacionário atual fica em ~97 ms/token com JIT (~113 ms sem). JIT mantido como extra opcional opt-in.
+> Nota de performance (medido em `0.9.4`, MHA, `engine/jit_kernels.py:1`): em decode batch-1 o ganho de JIT em RMSNorm/SwiGLU é nulo (~2% do passo); já a RoPE sobre o KV cache por camada (`_jit_rope_apply`, fused, bit-idêntico) é ~8–9× mais rápida que NumPy puro. Com pesos reais, 1 thread BLAS e `LITTLE_HAWK_JIT=1`, o passo estacionário caiu ~1,5× (165,7 → 109,9 ms/token no A/B intercalado). Com GQA=3 + otimizações posteriores, o passo estacionário atual fica em ~97 ms/token com JIT (~113 ms sem) **com o governor de CPU em `powersave`** — forçando `cpufreq performance` (e medindo quente) ele cai para **~70 ms/token**. JIT mantido como extra opcional opt-in.
 
 GQA nativo também é **opt-in** (default = MHA, comportamento inalterado):
 
