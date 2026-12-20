@@ -386,6 +386,8 @@ LITTLE_HAWK_N_KV_HEADS=3 LITTLE_HAWK_JIT=1 python -m cli.main infer --weights li
 
 > Medido com os pesos SmolLM-135M, 1 thread e A/B intercalado do passo estacionário: **164,9 → 114,2 ms/token (1,47×)** sem JIT e **117,7 → 99,1 ms/token (1,19×)** com `LITTLE_HAWK_JIT=1`. O cache K/V encolhe para `(1, n_kv_heads, 512, 64)`, a RoPE roda só nas cabeças KV e a atenção agrupa o matmul sem expandir K/V; `load_weights` fatia os pesos K/V expandidos pelo transplante. Equivalente ao MHA expandido (~1e-5 nos logits; `tests/test_equivalence.py` contra o HF passa com `LITTLE_HAWK_N_KV_HEADS=3`). O backend ONNX não suporta a flag.
 
+> Otimização posterior (bit-idêntica) no passo estacionário: contexto e tabelas RoPE das chaves são calculados 1× por token e reutilizados nas camadas, e `at`/`sm0` só são produzidos na camada 0. A/B intercalado com GQA=3: **121,6 → 112,7 ms/token (1,10×)** sem JIT e **105,7 → 97,0 ms/token (1,12×)** com `LITTLE_HAWK_JIT=1`.
+
 Teste estendido de contexto longo (>512 tokens, exercita position freeze):
 
 ```bash

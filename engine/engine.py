@@ -182,13 +182,17 @@ class MultiLayerEngine:
                 ctx_override = self.eviction.ctx_array()
             if salience_aware and slot_override is not None:
                 self.eviction.set_salience(int(slot_override), sal)
+        # Contexto e tabelas RoPE das chaves não dependem da camada: calcula 1×/token
+        prep = self.layers[0]._prepare_attend(n_ctx, win_ptr, self.S, self.W, self.max_cap,
+                                              self.wbi, self.si, ctx_override, self._rope_cos, self._rope_sin)
         for li,layer in enumerate(self.layers):
             kc,vc=caches[li]
             res = layer.attn_step(x,kc,vc,win_ptr,self.inv_freq,
                                           self.S,self.W,self.max_cap,
                                           self.wbi,self.si,n_ctx,
                                           slot_override=slot_override,ctx_override=ctx_override,
-                                          rope_cos=self._rope_cos,rope_sin=self._rope_sin)
+                                          rope_cos=self._rope_cos,rope_sin=self._rope_sin,
+                                          prep=prep,need_attn=(li==0))
             # Compat: attn_step agora retorna 5 valores (out, kc, vc, sm, at); antigos retornavam 4
             if len(res) == 5:
                 ao,kc,vc,sm,at = res

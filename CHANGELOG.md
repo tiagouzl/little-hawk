@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### ⚡ Performance
+- `step` estacionário bit-idêntico (~10–12% mais rápido): contexto (`ctx`/posições) e tabelas cos/sin das chaves (RoPE) são calculados 1× por token e reutilizados nas 30 camadas (`_prepare_attend`/`_rope_tables`), e a reordenação de `at` + telemetria `sm0` só roda na camada 0 (camadas >0 não alimentam evicção nem o retorno). A/B intercalado no mesmo processo com GQA=3, pesos reais e 1 thread: **121,6 → 112,7 ms/token (1,10×)** sem JIT e **105,7 → 97,0 ms/token (1,12×)** com `LITTLE_HAWK_JIT=1`.
+- Tentativas descartadas por ficarem dentro do ruído ou piores: GEMV 1D (`x@W` com vetor) e orientação nativa `[out,in]` em FFN/QKV/lm_head (o FFN já roda perto do teto de banda medido, ~12 GB/s para ~318 MB/token, e o layout atual `[in,out]` é o mais rápido).
+
 ## [0.9.4] - 2026-12-19
 
 ### ⚡ Performance

@@ -49,6 +49,41 @@ class TestStreamingCache:
         assert logits.shape == (1, eng.V)
         assert np.isfinite(logits).all()
 
+    def test_prep_reused_and_need_attn_skips_reorder(self, engine):
+        """Camadas >0 reutilizam prep e não pagam reordenação/telemetria de `at`."""
+        _, eng = engine
+        rng = np.random.default_rng(1)
+        _, caches, wp, _ = eng.prefill(rng.integers(0, eng.V, size=40).tolist())
+        n_ctx = 41
+        layer = eng.layers[0]
+        x = eng.embed[5][np.newaxis, np.newaxis, :]
+        prep = layer._prepare_attend(
+            n_ctx, wp, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, None, eng._rope_cos, eng._rope_sin
+        )
+        kc, vc = caches[0]
+        out1, k1, v1, sm1, at1 = layer.attn_step(
+            x, kc.copy(), vc.copy(), wp, eng.inv_freq, eng.S, eng.W, eng.max_cap, eng.wbi, eng.si, n_ctx
+        )
+        out2, k2, v2, sm2, at2 = layer.attn_step(
+            x,
+            kc.copy(),
+            vc.copy(),
+            wp,
+            eng.inv_freq,
+            eng.S,
+            eng.W,
+            eng.max_cap,
+            eng.wbi,
+            eng.si,
+            n_ctx,
+            prep=prep,
+            need_attn=False,
+        )
+        np.testing.assert_array_equal(out1, out2)
+        np.testing.assert_array_equal(k1, k2)
+        np.testing.assert_array_equal(v1, v2)
+        assert at1 is not None and sm1 > 0 and sm2 == 0.0 and at2 is None
+
 
 class TestWeightValidation:
     def test_rejects_missing_key(self, tmp_path, engine):
