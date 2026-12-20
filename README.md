@@ -376,7 +376,7 @@ LITTLE_HAWK_JIT=1 python scripts/profile_layer.py   # compara vs NumPy puro
 LITTLE_HAWK_JIT=1 python scripts/benchmark_latency.py --weights little_hawk_weights.npz --tokens 100
 ```
 
-> Nota de performance (medido em `engine/jit_kernels.py:1`): em decode batch-1 o ganho de JIT em RMSNorm/SwiGLU é nulo (~2% do passo). O gargalo real são os GEMVs das 30 camadas (~96% do tempo, ~250 ms/token). JIT mantido apenas como extra opcional.
+> Nota de performance (medido em `engine/jit_kernels.py:1`): em decode batch-1 o ganho de JIT em RMSNorm/SwiGLU é nulo (~2% do passo); já a RoPE sobre o KV cache por camada (`_jit_rope_apply`, fused, bit-idêntico) é ~8–9× mais rápida que NumPy puro. Com pesos reais, 1 thread BLAS e `LITTLE_HAWK_JIT=1`, o passo estacionário cai ~1,5× (165,7 → 109,9 ms/token no A/B intercalado). JIT mantido como extra opcional opt-in.
 
 Teste estendido de contexto longo (>512 tokens, exercita position freeze):
 
@@ -531,7 +531,7 @@ python examples/demo.py
 |---|---|---|
 | `[api]` | `fastapi`, `uvicorn` | Servidor HTTP/SSE (`api/server.py`) |
 | `[dev]` | `pytest`, `ruff`, `httpx` (+`[api]`) | Testes e lint |
-| `[jit]` | `numba` | Kernels JIT opt-in (ganho ~0 em decode batch-1) |
+| `[jit]` | `numba` | Kernels JIT opt-in (RoPE ~8–9× mais rápida; RMSNorm/SwiGLU ~0) |
 | `[onnx]` | `torch`, `onnx`, `onnxruntime` | Backend ONNX Runtime opt-in |
 | `[equiv]` | `torch`, `transformers` | Teste de equivalência numérica vs HF |
 

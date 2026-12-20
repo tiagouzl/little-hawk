@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [Unreleased]
+
+### ⚡ Performance
+- Reperfil pós-otimização de decode (pesos reais, 1 thread): FFN GEMVs são ~0,97 ms/camada (~23% do passo), não ~49%; variantes 2D/fundidas de `ffn`, `_project_qkv` e `_rope_apply` ficaram dentro do ruído e foram descartadas.
+- JIT opt-in (`LITTLE_HAWK_JIT=1`): novo `_jit_rope_apply` funde a RoPE com tabela cos/sin em um laço Numba bit-idêntico à versão NumPy (~8–9× mais rápido: 1,48 → 0,17 ms por 1×9×512×64). A/B intercalado do `step` estacionário com pesos reais: **165,7 → 109,9 ms/token (~1,51×)**.
+- README e docstring do `jit_kernels.py` atualizados com o perfil novo.
+
 ## [0.9.3] - 2026-12-19
 
 ### 🔧 Correções
