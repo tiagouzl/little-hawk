@@ -2,8 +2,10 @@
 engine/engine.py — MultiLayerEngine para Little Hawk
 """
 import os
+import warnings
 
 import numpy as np
+from . import probe
 from .transformer import LlamaLayer
 from .mojo_kernels import prefill_layer_forward
 
@@ -34,6 +36,7 @@ class MultiLayerEngine:
             self.eviction = NexusSalienceEviction(S=sink_size, W=window_size, seed=seed)
         # Logits do passo anterior → surprisal do token atual na chegada (só modos salience)
         self._prev_logits = None
+        self._scores_err_warned = False
         rng=np.random.default_rng(seed);s=0.02
         self.embed=rng.normal(0,s,(vocab_size,d_model)).astype(np.float32)
         self.W_lm=rng.normal(0,s,(d_model,vocab_size)).astype(np.float32)
@@ -166,7 +169,17 @@ class MultiLayerEngine:
         lse = np.log(np.exp(lg - m).sum()) + m
         return float(-(lg[token_id] - lse))
 
+    def _on_scores_error(self,e,at):
+        """update_scores nunca derruba o decode, mas a falha deixa de ser silenciosa."""
+        if probe.ON:
+            probe.emit("evict.scores_error",err=repr(e),at_shape=tuple(getattr(at,"shape",())))
+        if not self._scores_err_warned:
+            self._scores_err_warned=True
+            warnings.warn(f"eviction.update_scores falhou ({type(e).__name__}: {e}); scores não atualizados",
+                          RuntimeWarning,stacklevel=2)
+
     def step(self,token_id,caches,win_ptr,n_ctx):
+        _ts=probe.now() if probe.ON else 0
         x=self.embed[token_id][np.newaxis,np.newaxis,:]
         sm0=0.0;new_caches=[]
         # Evicção Nexus: escolhe vítima por score e fornece o ctx real (ordem de recência)
@@ -188,6 +201,7 @@ class MultiLayerEngine:
                                               self.wbi, self.si, ctx_override, self._rope_cos, self._rope_sin)
         for li,layer in enumerate(self.layers):
             kc,vc=caches[li]
+            _tl=probe.now() if probe.ON else 0
             res = layer.attn_step(x,kc,vc,win_ptr,self.inv_freq,
                                           self.S,self.W,self.max_cap,
                                           self.wbi,self.si,n_ctx,
@@ -200,7 +214,12 @@ class MultiLayerEngine:
             else:
                 ao,kc,vc,sm = res
                 at = None
+            if _tl:_ta=probe.now()
             x=x+ao;x=x+layer.ffn(x);new_caches.append((kc,vc))
+            if _tl:
+                _tf=probe.now()
+                probe.emit("layer.attn",layer=li,dur_ns=_ta-_tl)
+                probe.emit("layer.ffn",layer=li,dur_ns=_tf-_ta)
             if li==0:
                 sm0=sm
                 # Atualiza scores do reservoir com pesos de atenção da camada 0
@@ -217,11 +236,13 @@ class MultiLayerEngine:
                         score_ctx = ctx_override
                     try:
                         self.eviction.update_scores(score_ctx, at)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._on_scores_error(e, at)
+        _th=probe.now() if probe.ON else 0
         xn=self._rms_norm(x[:,0,:],self.norm_w)
         # lm_head via [V,d] contígua: sgemv orientado a linhas (~8ms vs ~14ms)
         logits=(self.W_lm_t @ xn[0].reshape(-1,1)).T
+        if _th:probe.emit("lm_head",dur_ns=probe.now()-_th)
         if salience_aware:
             self._prev_logits = logits  # prediz o próximo token — cadeia de surprisal
         if self.eviction is not None and n_ctx > self.max_cap:
@@ -229,6 +250,7 @@ class MultiLayerEngine:
         else:
             # win_ptr só avança quando estamos na fase de janela
             new_win_ptr=(win_ptr+1)%self.W if n_ctx>self.S else win_ptr
+        if _ts:probe.emit("step",n_ctx=n_ctx,dur_ns=probe.now()-_ts,evict=self.eviction_name)
         return logits,new_caches,new_win_ptr,sm0
     def prefill(self,tokens,caches=None):
         """Forward batched do prompt.

@@ -27,6 +27,7 @@ Limitação de escopo (intencional, educacional):
 """
 
 import asyncio
+import itertools
 import json
 import os
 import queue as _queue_mod
@@ -40,7 +41,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from engine import get_engine, is_onnx_enabled
+from engine import get_engine, is_onnx_enabled, probe
 from engine.engine import MultiLayerEngine
 from runtime.inference import LittleHawkInference, SamplingConfig
 from runtime.tokenizer import BPETokenizer, CORPUS
@@ -57,6 +58,7 @@ _gen_semaphore: asyncio.Semaphore | None = None
 _load_lock = threading.Lock()
 _gen_lock = threading.Lock()  # serializa gerações em engines não thread-safe
 _thread_pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENCY, thread_name_prefix="hawk-gen")
+_REQ_IDS = itertools.count(1)  # id de causa por requisição (sondas: engine/probe.py)
 
 
 def _needs_serial_generation(engine) -> bool:
@@ -173,6 +175,7 @@ def _blocking_stream(
     out_q: _queue_mod.Queue,
     cancel: threading.Event,
     min_p: float = 0.0,
+    cause_id: str = "",
 ):
     """Roda em thread (CPU-bound). Empurra chunks decodificados; aborta via cancel.
 
@@ -183,15 +186,26 @@ def _blocking_stream(
         max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, rep_penalty=rep_penalty, min_p=min_p
     )
 
+    n_tok = 0
+    t_req = probe.now() if probe.ON else 0
+    cause_tok = probe.push_cause(cause_id or None)  # eventos desta thread herdam a causa da requisição
+    if t_req:
+        probe.emit("req.generate.start", prompt_chars=len(prompt), max_tokens=max_tokens)
+
     def on_token(text: str, step: int, stats: dict):
-        if text:
-            out_q.put(text)
+        nonlocal n_tok
         if cancel.is_set():
             raise ClientDisconnected()
+        if text:
+            n_tok += 1
+            out_q.put(text)
 
     try:
         if _needs_serial_generation(_hawk.engine):
+            t_lock = probe.now() if probe.ON else 0
             with _gen_lock:
+                if t_lock:
+                    probe.emit("req.lock_wait", dur_ns=probe.now() - t_lock)
                 # Cliente pode ter desconectado/timeout enquanto esperava o lock:
                 # aborta antes do prefill para não segurar o lock à toa.
                 if cancel.is_set():
@@ -204,6 +218,9 @@ def _blocking_stream(
     except Exception as e:
         out_q.put(e)
     finally:
+        if t_req:
+            probe.emit("req.generate.end", dur_ns=probe.now() - t_req, tokens=n_tok, cancelled=cancel.is_set())
+        probe.pop_cause(cause_tok)
         out_q.put(None)  # fim normal, cancelado ou erro — nunca trava o SSE até timeout
 
 
@@ -223,8 +240,12 @@ async def _stream_sse(
     loop = asyncio.get_running_loop()
     out_q: _queue_mod.Queue = _queue_mod.Queue()
     cancel = threading.Event()
+    cid = f"req-{next(_REQ_IDS)}"
+    t_q = probe.now() if probe.ON else 0
 
     async with _ensure_semaphore():
+        if t_q:
+            probe.emit("req.sem_wait", cause=cid, dur_ns=probe.now() - t_q)
         future = _thread_pool.submit(
             _blocking_stream,
             prompt,
@@ -236,6 +257,7 @@ async def _stream_sse(
             out_q,
             cancel,
             min_p,
+            cause_id=cid,
         )
         deadline = loop.time() + TIMEOUT_SECS
         timed_out = False
@@ -264,7 +286,7 @@ async def _stream_sse(
         finally:
             cancel.set()
             try:
-                future.result(timeout=5.0)
+                await asyncio.wait_for(asyncio.wrap_future(future), timeout=5.0)
             except Exception:
                 pass
 
