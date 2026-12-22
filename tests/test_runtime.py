@@ -154,3 +154,10 @@ class TestNoWindowEngine:
         assert isinstance(tel.stats["panel"], list)
         # max_cap<=0 ⇒ nenhum token conta como evicção (guarda no generate).
         assert tel.stats["evictions"] == 0
+
+
+def test_sampler_masks_forbidden_special_tokens():
+    sampler = Sampler(SamplingConfig(temperature=1.0, top_k=0, top_p=1.0, rep_penalty=1.0))
+    logits = np.array([100.0, 90.0, 80.0, 1.0], dtype=np.float64)
+    token_id = sampler.sample(logits, forbidden_ids={0, 1, 2})
+    assert token_id == 3

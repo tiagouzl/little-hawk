@@ -1,6 +1,7 @@
 """Testes do tokenizer e do decode incremental."""
 
 import sys
+import json
 from pathlib import Path
 
 import pytest
@@ -139,3 +140,63 @@ class TestStreamDecoder:
 
     def test_unknown_id_returns_empty(self):
         assert StreamDecoder(_donor_tok({})).push(42) == ""
+
+
+def test_cached_tokenizer_config_overrides_stale_special_ids(tmp_path, monkeypatch):
+    tokenizers = pytest.importorskip("tokenizers")
+    home = tmp_path / "home"
+    donor_dir = home / ".cache" / "huggingface" / "hub" / "models--Other--Model" / "snapshots" / "s1"
+    donor_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    t = tokenizers.Tokenizer(tokenizers.models.BPE())
+    t.add_tokens(["<|endoftext|>", "<|im_start|>", "<|im_end|>", "hello"])
+    t.add_special_tokens(
+        [
+            tokenizers.AddedToken("<|endoftext|>", special=True),
+            tokenizers.AddedToken("<|im_start|>", special=True),
+            tokenizers.AddedToken("<|im_end|>", special=True),
+        ]
+    )
+    (donor_dir / "tokenizer.json").write_text(t.to_str(), encoding="utf-8")
+    (donor_dir / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>"}),
+        encoding="utf-8",
+    )
+    vocab = t.get_vocab()
+    meta = tmp_path / "stale_meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "donor": "Other/Model",
+                "vocab": vocab,
+                "vocab_size": len(vocab),
+                "bos_id": 1,
+                "eos_id": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    tok = BPETokenizer()
+    tok.load_donor_vocab(str(meta))
+    assert tok.bos_id == vocab["<|endoftext|>"]
+    assert tok.eos_id == vocab["<|endoftext|>"]
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["hf-cache", "meta-only"])
+def test_only_special_tokens_are_marked(tmp_path, monkeypatch, cached):
+    tokenizers = pytest.importorskip("tokenizers")
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    t = tokenizers.Tokenizer(tokenizers.models.BPE())
+    t.add_special_tokens(["<|im_end|>"])
+    t.add_tokens(["<>", "<()>", "<tool_call>"])
+    if cached:
+        donor_dir = home / ".cache/huggingface/hub/models--Other--Model/snapshots/s1"
+        donor_dir.mkdir(parents=True)
+        (donor_dir / "tokenizer.json").write_text(t.to_str(), encoding="utf-8")
+    vocab = t.get_vocab()
+    meta = tmp_path / "m_meta.json"
+    meta.write_text(json.dumps({"donor": "Other/Model", "vocab": vocab, "vocab_size": len(vocab)}), encoding="utf-8")
+    tok = BPETokenizer()
+    tok.load_donor_vocab(str(meta))
+    assert tok.special_token_ids == {vocab["<|im_end|>"]}

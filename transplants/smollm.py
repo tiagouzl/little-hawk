@@ -38,13 +38,13 @@ def warn(s):return f"  {YELLOW}⚠{RESET} {s}"
 def hdr(s): print(f"\n{BOLD}{s}{RESET}\n{DIM}{'─'*58}{RESET}")
 
 MODEL_CONFIGS={
-    "smollm-135m":  {"id":"HuggingFaceTB/SmolLM-135M",  "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":10000.0},
-    "smollm2-135m": {"id":"HuggingFaceTB/SmolLM2-135M", "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":100000.0},
-    "smollm2-135m-instruct": {"id":"HuggingFaceTB/SmolLM2-135M-Instruct", "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":100000.0},
-    "smollm2-360m": {"id":"HuggingFaceTB/SmolLM2-360M", "d_model":960, "inter":2560, "n_heads":15, "n_kv":5,  "n_layers":32, "vocab":49152, "rope":100000.0},
-    "smollm2-360m-instruct": {"id":"HuggingFaceTB/SmolLM2-360M-Instruct", "d_model":960, "inter":2560, "n_heads":15, "n_kv":5,  "n_layers":32, "vocab":49152, "rope":100000.0},
-    "smollm2-1.7b": {"id":"HuggingFaceTB/SmolLM2-1.7B", "d_model":2048,"inter":8192, "n_heads":32, "n_kv":32, "n_layers":24, "vocab":49152, "rope":130000.0},
-    "smollm2-1.7b-instruct": {"id":"HuggingFaceTB/SmolLM2-1.7B-Instruct", "d_model":2048,"inter":8192, "n_heads":32, "n_kv":32, "n_layers":24, "vocab":49152, "rope":130000.0},
+    "smollm-135m":  {"id":"HuggingFaceTB/SmolLM-135M",  "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":10000.0, "bos":0, "eos":0},
+    "smollm2-135m": {"id":"HuggingFaceTB/SmolLM2-135M", "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":100000.0, "bos":1, "eos":2},
+    "smollm2-135m-instruct": {"id":"HuggingFaceTB/SmolLM2-135M-Instruct", "d_model":576, "inter":1536, "n_heads":9,  "n_kv":3,  "n_layers":30, "vocab":49152, "rope":100000.0, "bos":1, "eos":2},
+    "smollm2-360m": {"id":"HuggingFaceTB/SmolLM2-360M", "d_model":960, "inter":2560, "n_heads":15, "n_kv":5,  "n_layers":32, "vocab":49152, "rope":100000.0, "bos":1, "eos":2},
+    "smollm2-360m-instruct": {"id":"HuggingFaceTB/SmolLM2-360M-Instruct", "d_model":960, "inter":2560, "n_heads":15, "n_kv":5,  "n_layers":32, "vocab":49152, "rope":100000.0, "bos":1, "eos":2},
+    "smollm2-1.7b": {"id":"HuggingFaceTB/SmolLM2-1.7B", "d_model":2048,"inter":8192, "n_heads":32, "n_kv":32, "n_layers":24, "vocab":49152, "rope":130000.0, "bos":1, "eos":2},
+    "smollm2-1.7b-instruct": {"id":"HuggingFaceTB/SmolLM2-1.7B-Instruct", "d_model":2048,"inter":8192, "n_heads":32, "n_kv":32, "n_layers":24, "vocab":49152, "rope":130000.0, "bos":1, "eos":2},
 }
 DEFAULT_MODEL="smollm-135m"
 # Compatibilidade: expõe constantes do modelo padrão para importadores antigos
@@ -53,7 +53,7 @@ D_MODEL=MODEL_CONFIGS[DEFAULT_MODEL]["d_model"];INTERMEDIATE=MODEL_CONFIGS[DEFAU
 N_HEADS=MODEL_CONFIGS[DEFAULT_MODEL]["n_heads"];N_KV_HEADS=MODEL_CONFIGS[DEFAULT_MODEL]["n_kv"]
 D_K=D_MODEL//N_HEADS;N_LAYERS=MODEL_CONFIGS[DEFAULT_MODEL]["n_layers"];VOCAB_SIZE=MODEL_CONFIGS[DEFAULT_MODEL]["vocab"]
 ROPE_BASE=MODEL_CONFIGS[DEFAULT_MODEL]["rope"];GQA_RATIO=N_HEADS//N_KV_HEADS
-BOS_ID=1;EOS_ID=2;DEFAULT_N_LAYERS=4
+BOS_ID=0;EOS_ID=0;DEFAULT_N_LAYERS=4
 
 def download_file(filename,cache_dir=None):
     from huggingface_hub import hf_hub_download
@@ -71,6 +71,15 @@ def download_vocab():
     for e in data.get("added_tokens",[]):vocab[e["content"]]=e["id"]
     print(ok(f"Vocabulário: {len(vocab):,} tokens"))
     return vocab
+
+def download_tokenizer_config():
+    from huggingface_hub import hf_hub_download
+    try:
+        path=hf_hub_download(repo_id=MODEL_ID,filename="tokenizer_config.json")
+        with open(path,encoding="utf-8") as f: return json.load(f)
+    except Exception as e:
+        print(warn(f"tokenizer_config.json indisponível: {e}"))
+        return {}
 
 def expand_gqa(w,n_kv,n_heads):
     ratio=n_heads//n_kv;d_k_kv=w.shape[0]//n_kv
@@ -181,11 +190,12 @@ def main(argv=None):
     args=parser.parse_args(argv[1:] if argv is not None else None)
 
     # Configura globais para o modelo escolhido (mantém compatibilidade com funções legadas)
-    global MODEL_ID, D_MODEL, INTERMEDIATE, N_HEADS, N_KV_HEADS, D_K, N_LAYERS, VOCAB_SIZE, ROPE_BASE, GQA_RATIO
+    global MODEL_ID, D_MODEL, INTERMEDIATE, N_HEADS, N_KV_HEADS, D_K, N_LAYERS, VOCAB_SIZE, ROPE_BASE, GQA_RATIO, BOS_ID, EOS_ID
     cfg = MODEL_CONFIGS[args.model]
     MODEL_ID = cfg["id"]; D_MODEL = cfg["d_model"]; INTERMEDIATE = cfg["inter"]
     N_HEADS = cfg["n_heads"]; N_KV_HEADS = cfg["n_kv"]; N_LAYERS = cfg["n_layers"]
     VOCAB_SIZE = cfg["vocab"]; ROPE_BASE = cfg["rope"]
+    BOS_ID = cfg["bos"]; EOS_ID = cfg["eos"]
     D_K = D_MODEL // N_HEADS; GQA_RATIO = N_HEADS // N_KV_HEADS
 
     if args.validate:validate(args.validate);return
@@ -221,10 +231,12 @@ def main(argv=None):
     pkg=extract(st_path,args.layers)
 
     hdr("Vocabulário")
-    try:vocab=download_vocab()
+    try:
+        vocab=download_vocab()
     except Exception as e:
-        print(warn(f"tokenizer.json falhou — vocab mínimo"))
-        vocab={"<|endoftext|>":0,"<|im_start|>":1,"<|im_end|>":2}
+        print(err(f"Tokenizer obrigatório indisponível: {e}"))
+        raise SystemExit(1)
+    tokenizer_config=download_tokenizer_config()
 
     hdr("Salvando")
     np.savez_compressed(args.output,**pkg)
@@ -234,7 +246,8 @@ def main(argv=None):
         json.dump({"donor":MODEL_ID,"n_layers":args.layers,"d_model":D_MODEL,
                    "intermediate":INTERMEDIATE,"n_heads":N_HEADS,"d_k":D_K,
                    "vocab_size":VOCAB_SIZE,"rope_base":ROPE_BASE,
-                   "bos_id":BOS_ID,"eos_id":EOS_ID,"vocab":vocab},f,ensure_ascii=False,indent=2)
+                   "bos_id":BOS_ID,"eos_id":EOS_ID,"vocab":vocab,
+                   "chat_template":tokenizer_config.get("chat_template")},f,ensure_ascii=False,indent=2)
     print(ok(meta));validate(args.output)
     print(f"\n{BOLD}{'═'*58}{RESET}")
     print(f"  {CYAN}python little_hawk_cli.py --weights {args.output}{RESET}\n")

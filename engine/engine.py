@@ -71,7 +71,12 @@ class MultiLayerEngine:
         self.V=int(data["_meta_vocab_size"]);self.bos_id=int(data["_meta_bos_id"])
         self.eos_id=int(data["_meta_eos_id"]);rope_base=float(data["_meta_rope_base"])
         req = self._n_kv_heads_req
-        self.n_kv_heads = self.n_heads if req is None else int(req)
+        if req is None:
+            # Sem pedido explícito: K/V nativos (GQA) se revelam pelo shape de W_k
+            rows = data["L0_W_k"].shape[0] if "L0_W_k" in data else self.d_model
+            native = 0 < rows < self.d_model and rows % self.d_k == 0
+            req = rows // self.d_k if native else self.n_heads
+        self.n_kv_heads = int(req)
         if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
             raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
         self.embed=data["embed"].astype(np.float32)

@@ -912,6 +912,10 @@ class TestGQA:
         fresh = MultiLayerEngine(n_kv_heads=2, **kw)
         fresh.load_weights(path)
         assert fresh.n_kv_heads == 2
+        # Sem n_kv_heads (caminho da API): infere GQA dos pesos; expandidos seguem MHA
+        auto = MultiLayerEngine(**kw)
+        auto.load_weights(path)
+        assert auto.n_kv_heads == (4 if expanded else 2)
         for i, (L, F) in enumerate(zip(gqa.layers, fresh.layers)):
             assert np.array_equal(F.W_k, L.W_k)
             assert np.array_equal(F.W_v, L.W_v)

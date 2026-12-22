@@ -37,12 +37,16 @@ class Sampler:
         e = np.exp(x - x.max())
         return e / e.sum()
 
-    def sample(self, logits: np.ndarray, generated: list[int] | None = None, rng=None) -> int:
+    def sample(self, logits: np.ndarray, generated: list[int] | None = None, rng=None, forbidden_ids=None) -> int:
         cfg = self.config
         rng = rng if rng is not None else np.random
         # ponytail: fallback global mantido — TestSampling.test_deterministic_with_seed
         # semeia np.random e exige repetibilidade; trocar por default_rng() quebra o contrato.
         logits = logits.astype(np.float64)
+        if forbidden_ids:
+            valid_ids = [int(i) for i in forbidden_ids if 0 <= int(i) < logits.size]
+            if valid_ids:
+                logits[valid_ids] = -np.inf
         # Penalidade de repetição
         if cfg.rep_penalty != 1.0 and generated:
             for tid in set(generated[-64:]):
@@ -190,6 +194,7 @@ class LittleHawkInference:
         ev = 0; lat = 0.0; sm = 0.0; ts = ""
         last_logits = None; n_ctx = 0
         sampler = self.sampler if sampling_config is None else Sampler(sampling_config)
+        forbidden_ids = getattr(self.tok, "special_token_ids", set()) - {self.tok.eos_id}
         output_tokens = []
         # Prefill batched do prompt (TTFT ~10-20× menor que step sequencial);
         # engine.prefill lida com chunked >max_cap e expõe mesma interface para ONNX
@@ -203,7 +208,7 @@ class LittleHawkInference:
                 last_logits = logits[0]
         for step in range(sampler.config.max_tokens):
             t0 = time.perf_counter()
-            nid = sampler.sample(last_logits.copy(), generated=generated)
+            nid = sampler.sample(last_logits.copy(), generated=generated, forbidden_ids=forbidden_ids)
             n_ctx += 1
             logits, caches, win_ptr, sm = self.engine.step(nid, caches, win_ptr, n_ctx)
             last_logits = logits[0]
@@ -264,6 +269,7 @@ class LittleHawkInference:
             spec.observe(ids[i:i + spec.n])
         ev = 0; lat = 0.0; sm = 0.0; ts = ""
         sampler = self.sampler if cfg is None else Sampler(cfg)
+        forbidden_ids = getattr(self.tok, "special_token_ids", set()) - {self.tok.eos_id}
         max_tokens = sampler.config.max_tokens
         n_ctx = 0
         t_start = time.perf_counter()
@@ -340,7 +346,7 @@ class LittleHawkInference:
                 break
             # token bônus: o alvo assume no ponto de parada
             t0 = time.perf_counter()
-            nid = sampler.sample(cur.copy(), generated=generated)
+            nid = sampler.sample(cur.copy(), generated=generated, forbidden_ids=forbidden_ids)
             n_ctx += 1
             lg_b, caches, win_ptr, sm = eng.step(nid, caches, win_ptr, n_ctx)
             prev_logits = lg_b[0]
@@ -364,7 +370,7 @@ class LittleHawkInference:
         while emitted_count < max_tokens and not stopped:
             stats.fallback_steps += 1
             t0 = time.perf_counter()
-            nid = sampler.sample(prev_logits.copy(), generated=generated)
+            nid = sampler.sample(prev_logits.copy(), generated=generated, forbidden_ids=forbidden_ids)
             n_ctx += 1
             lg, caches, win_ptr, sm = eng.step(nid, caches, win_ptr, n_ctx)
             prev_logits = lg[0]

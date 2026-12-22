@@ -107,10 +107,11 @@ Exemplos:
         "--model",
         type=str,
         required=True,
-        choices=["smollm-135m", "smollm2-135m", "smollm2-360m", "smollm2-1.7b", "qwen2.5-0.5b"],
+        choices=["smollm-135m", "smollm2-135m", "smollm2-135m-instruct", "smollm2-360m", "smollm2-1.7b", "qwen2.5-0.5b"],
         help="Modelo a transplantar",
     )
     transplant_parser.add_argument("--layers", type=int, default=4, help="Número de camadas")
+    transplant_parser.add_argument("--output", type=str, default=None, help="Arquivo .npz de saída")
 
     # Subcomando api
     api_parser = subparsers.add_parser("api", help="Inicia servidor API")
@@ -159,13 +160,21 @@ def handle_infer(args):
 
 
 def handle_chat(args):
-    """Processa modo interativo / chat contínuo"""
+    """Chat com histórico e template nativo do checkpoint Instruct."""
     print(BANNER)
     print(f"  {CYAN}Modo Interativo iniciado. Digite 'sair', 'exit' ou 'quit' para encerrar.{RESET}\n")
 
     eviction = getattr(args, "eviction", os.getenv("LITTLE_HAWK_EVICTION", "fifo"))
     tok, engine = build_tokenizer_and_engine(args.weights, eviction=eviction)
     hawk = LittleHawkInference(tokenizer=tok, engine=engine)
+
+    if not getattr(tok, "chat_template", None):
+        print(
+            f"{YELLOW}Este checkpoint não possui template de conversa Instruct. "
+            "O modelo-base é apenas completador de texto. Gere SmolLM2-135M-Instruct "
+            "e informe o arquivo de pesos correspondente.{RESET}"
+        )
+        return
 
     cfg = SamplingConfig(
         max_tokens=args.max_tokens,
@@ -175,44 +184,67 @@ def handle_chat(args):
         rep_penalty=args.rep_penalty,
         min_p=getattr(args, "min_p", 0.0),
     )
+    messages = []
+    system_prompt = (
+        "Você é um assistente útil, claro e honesto. Responda em português brasileiro. "
+        "Seja conciso e preciso. Se não souber, diga que não sabe. Não invente informações."
+    )
 
     while True:
         try:
-            prompt = input(f"\n{BOLD}{GREEN}Você > {RESET}").strip()
-            if not prompt:
+            user_text = input(f"\n{BOLD}{GREEN}Você > {RESET}").strip()
+            if not user_text:
                 continue
-            if prompt.lower() in ("sair", "exit", "quit", "q"):
+            if user_text.lower() in ("sair", "exit", "quit", "q"):
                 print(f"{YELLOW}Encerrando sessão interativa.{RESET}")
                 break
 
+            messages.append(("user", user_text))
+            # Seis mensagens recentes, além da instrução fixa, limitam o custo do prefill.
+            recent = messages[-6:]
+            parts = [f"<|im_start|>system\n{system_prompt}<|im_end|>\n"]
+            parts.extend(
+                f"<|im_start|>{role}\n{content}<|im_end|>\n"
+                for role, content in recent
+            )
+            parts.append("<|im_start|>assistant\n")
+            chat_prompt = "".join(parts)
+
             print(f"{BOLD}{CYAN}Little Hawk > {RESET}", end="", flush=True)
-            spec_k = getattr(args, "speculative", 0)
-            if args.no_panel:
-                hawk.generate(
-                    prompt,
-                    sampling_config=cfg,
-                    on_token=lambda text, step, stats: print(text, end="", flush=True),
-                    panel=False,
-                    speculative_k=spec_k,
-                )
-                print()
-            else:
-                telemetry = ConsoleTelemetry()
-                hawk.generate(prompt, sampling_config=cfg, telemetry=telemetry, speculative_k=spec_k)
+            response_parts = []
+
+            def emit(chunk, step, stats, parts=response_parts):
+                parts.append(chunk)
+                print(chunk, end="", flush=True)
+
+            hawk.generate(
+                chat_prompt,
+                sampling_config=cfg,
+                on_token=emit,
+                panel=False,
+                speculative_k=0,
+            )
+            print()
+            messages.append(("assistant", "".join(response_parts).strip()))
         except (KeyboardInterrupt, EOFError):
             print(f"\n{YELLOW}Encerrando sessão interativa.{RESET}")
             break
-
 
 def handle_transplant(args):
     """Processa comando transplant"""
     print(BANNER)
     print(f"  {GREEN}Transplantando modelo: {args.model}{RESET}")
 
-    if args.model in ("smollm-135m", "smollm2-135m", "smollm2-360m", "smollm2-1.7b"):
+    if args.model in ("smollm-135m", "smollm2-135m", "smollm2-135m-instruct", "smollm2-360m", "smollm2-1.7b"):
         from transplants.smollm import main as transplant_main
 
-        transplant_main(["transplants/smollm.py", "--model", args.model, "--layers", str(args.layers)])
+        output = getattr(args, "output", None)
+        if output is None and args.model.endswith("-instruct"):
+            output = "little_hawk_smollm2_135m_instruct_weights.npz"
+        cmd = ["transplants/smollm.py", "--model", args.model, "--layers", str(args.layers)]
+        if output:
+            cmd.extend(["--output", output])
+        transplant_main(cmd)
     elif args.model == "qwen2.5-0.5b":
         from transplants.qwen import main as transplant_qwen_main
 
@@ -266,11 +298,17 @@ def build_tokenizer_and_engine(weights_path, eviction="fifo"):
                 sink_size=4,
                 window_size=508,
                 vocab_size=int(meta.get("vocab_size", DEFAULT_MODEL_CONFIG["vocab_size"])),
+                n_kv_heads=(
+                    int(meta["n_kv_heads"]) if meta.get("n_kv_heads") is not None else None
+                ),
                 eviction=eviction,
             )
         print(f"  {GREEN}✓ Carregando pesos...{RESET}")
         try:
             engine.load_weights(weights_path)
+            # O tokenizer HF prevalece sobre metadados legados possivelmente incorretos.
+            engine.bos_id = tok.bos_id
+            engine.eos_id = tok.eos_id
         except ValueError as e:
             print(f"  {RED}✗ Pesos inválidos ou corrompidos:{RESET}\n{e}")
             sys.exit(1)

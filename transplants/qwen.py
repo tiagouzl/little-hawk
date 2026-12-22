@@ -45,7 +45,7 @@ def warn(s): return f"  {YELLOW}⚠{RESET} {s}"
 def hdr(s):  print(f"\n{BOLD}{s}{RESET}\n{DIM}{'─'*60}{RESET}")
 
 # ── Configuração Qwen2.5-0.5B ───────────────────────────────────────────────
-MODEL_ID      = "Qwen/Qwen2.5-0.5B"
+MODEL_ID      = "Qwen/Qwen2.5-0.5B-Instruct"
 D_MODEL       = 896
 INTERMEDIATE  = 4864
 N_HEADS       = 14      # heads de Q
@@ -80,6 +80,18 @@ def download_vocab(MODEL_ID):
         vocab[e["content"]] = e["id"]
     print(ok(f"Vocabulário: {len(vocab):,} tokens"))
     return vocab
+
+def download_tokenizer_config(model_id):
+    """Obtém template de conversa e configuração oficial do tokenizer."""
+    from huggingface_hub import hf_hub_download
+    try:
+        path = hf_hub_download(repo_id=model_id, filename="tokenizer_config.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        print(warn(f"tokenizer_config.json indisponível: {exc}"))
+        return {}
+
 
 def find_cached(cache_dir=None):
     """Localiza o safetensors no cache local antes de baixar."""
@@ -207,15 +219,10 @@ def extract(st_paths, n_layers, output, cache_dir=None):
 
         # Bias Q (já tem N_HEADS*D_K dimensões — sem expansão)
         b_q = get_tensor(f"{pfx}.self_attn.q_proj.bias")   # [14*64]
-        # Bias K e V precisam de expansão GQA
-        b_k_raw = get_tensor(f"{pfx}.self_attn.k_proj.bias")  # [2*64]
-        b_v_raw = get_tensor(f"{pfx}.self_attn.v_proj.bias")  # [2*64]
-        b_k = expand_gqa_bias(b_k_raw, N_KV_HEADS, N_HEADS)
-        b_v = expand_gqa_bias(b_v_raw, N_KV_HEADS, N_HEADS)
-
-        # Expande W_k e W_v de GQA → MHA
-        W_k = expand_gqa(W_k, N_KV_HEADS, N_HEADS)
-        W_v = expand_gqa(W_v, N_KV_HEADS, N_HEADS)
+        # Preserva GQA nativo: o engine NumPy suporta n_kv_heads e evita
+        # multiplicar K/V por 7, reduzindo pesos e cache sem perda numérica.
+        b_k = get_tensor(f"{pfx}.self_attn.k_proj.bias")  # [2*64]
+        b_v = get_tensor(f"{pfx}.self_attn.v_proj.bias")  # [2*64]
 
         rms_attn = get_tensor(f"{pfx}.input_layernorm.weight")
         rms_ffn  = get_tensor(f"{pfx}.post_attention_layernorm.weight")
@@ -235,11 +242,11 @@ def extract(st_paths, n_layers, output, cache_dir=None):
         })
         print(ok(f"Camada {i:2d}  "
                  f"W_q{list(W_q.shape)}  W_k{list(W_k.shape)}  "
-                 f"b_q{list(b_q.shape)}  b_k{list(b_k.shape)}"))
+                 f"b_q{list(b_q.shape)}  b_k{list(b_k.shape)}  GQA nativo"))
 
     # ── Salva .npz ───────────────────────────────────────────────────────────
     hdr(f"Salvando {output}")
-    np.savez_compressed(output, **pkg)
+    np.savez(output, **pkg)
     mb = Path(output).stat().st_size / 1e6
     print(ok(f"{output}  ({mb:.0f} MB)"))
 
@@ -247,6 +254,7 @@ def extract(st_paths, n_layers, output, cache_dir=None):
     hdr(f"Salvando {output}")
     # Vocabulário embutido no meta — garante encode/decode sem cache HF
     vocab = download_vocab(MODEL_ID)
+    tokenizer_config = download_tokenizer_config(MODEL_ID)
     meta_path = output.replace(".npz", "_meta.json")
     meta = {
         "donor":       MODEL_ID,
@@ -262,6 +270,8 @@ def extract(st_paths, n_layers, output, cache_dir=None):
         "eos_id":      EOS_ID,
         "has_bias":    HAS_BIAS,
         "vocab":       vocab,
+        "chat_template":tokenizer_config.get("chat_template"),
+        "stop_token_ids":[EOS_ID, 151643],
     }
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -290,7 +300,11 @@ def validate(npz_path):
         print(err(f"{errs} chaves faltando"))
 
 def main(argv=None):
+    global MODEL_ID
     p = argparse.ArgumentParser(description="Little Hawk Transplant — Qwen2.5-0.5B")
+    p.add_argument("--model-id", type=str, default=MODEL_ID,
+                   choices=("Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-0.5B-Instruct"),
+                   help="Checkpoint Qwen2.5 compatível com esta arquitetura")
     p.add_argument("--layers",    type=int,  default=N_LAYERS,
                    help=f"Número de camadas a extrair (padrão: {N_LAYERS})")
     p.add_argument("--output",    type=str,  default="qwen_weights.npz")
@@ -298,6 +312,8 @@ def main(argv=None):
     p.add_argument("--inspect",   action="store_true")
     p.add_argument("--validate",  type=str,  default=None)
     args = p.parse_args(argv[1:] if argv is not None else None)
+
+    MODEL_ID = args.model_id
 
     if args.validate:
         validate(args.validate); return

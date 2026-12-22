@@ -4,6 +4,7 @@ runtime/tokenizer.py — BPETokenizer para Little Hawk
 import re, json, codecs
 from collections import Counter
 from typing import Dict, List, Tuple
+from pathlib import Path
 import numpy as np
 
 CORPUS = """
@@ -33,6 +34,7 @@ class BPETokenizer:
         self.vocab:dict[str,int]={};self.id_to_token:dict[int,str]={}
         self.merges:list[tuple]=[];self._trained=False
         self._donor_mode=False;self.bos_id=1;self.eos_id=2
+        self.chat_template=None;self.special_token_ids=set()
     def _pretokenize(self,text):
         return [[self.SPACE]+list(w) for w in re.findall(r"\w+|[^\w\s]",text.lower(),re.UNICODE)]
     @staticmethod
@@ -160,12 +162,24 @@ class BPETokenizer:
     def load_donor_vocab(self,meta_path):
         with open(meta_path,encoding="utf-8") as f:meta=json.load(f)
         self.bos_id=int(meta.get("bos_id",1));self.eos_id=int(meta.get("eos_id",2))
+        self.chat_template=meta.get("chat_template")
         self._hf_tok=None
         raw=meta.get("vocab",{})
         # Tokenizer.json exato do donor no cache HF é a fonte preferida; fallback: vocab embutido no meta
         hits=self._find_hf_tokenizer(meta.get("donor","HuggingFaceTB/SmolLM-135M"))
         hf_vocab=None
+        hf_config={}
         if hits:
+            # tokenizer_config.json é a fonte de verdade para BOS/EOS e chat template.
+            config_path=Path(hits[0]).with_name("tokenizer_config.json")
+            if config_path.exists():
+                try:
+                    with open(config_path,encoding="utf-8") as f:
+                        hf_config=json.load(f)
+                    self.chat_template=hf_config.get("chat_template") or self.chat_template
+                except (OSError,ValueError,TypeError) as exc:
+                    import warnings
+                    warnings.warn(f"Não foi possível ler tokenizer_config.json: {exc}")
             try:
                 from tokenizers import Tokenizer as HFTok
                 hf=HFTok.from_file(hits[0])
@@ -194,7 +208,35 @@ class BPETokenizer:
                 f"tokenizer.json do doador '{meta.get('donor')}' não está no cache HF "
                 f"(ou é incompatível com o meta). "
                 f"Rode novamente o script de transplant para regenerar o _meta.json.")
+        def _token_content(value):
+            return value.get("content") if isinstance(value,dict) else value
+        bos_token=_token_content(hf_config.get("bos_token"))
+        eos_token=_token_content(hf_config.get("eos_token"))
+        if bos_token in self.vocab:
+            configured_bos=int(self.vocab[bos_token])
+            if configured_bos != self.bos_id:
+                import warnings
+                warnings.warn(f"bos_id do meta ({self.bos_id}) diverge do tokenizer ({configured_bos}); corrigindo")
+            self.bos_id=configured_bos
+        if eos_token in self.vocab:
+            configured_eos=int(self.vocab[eos_token])
+            if configured_eos != self.eos_id:
+                import warnings
+                warnings.warn(f"eos_id do meta ({self.eos_id}) diverge do tokenizer ({configured_eos}); corrigindo")
+            self.eos_id=configured_eos
         self._trained=True;self._donor_mode=True
+        self.special_token_ids=self._donor_special_ids(hits[0] if hf_vocab else None,hf_config)
+    def _donor_special_ids(self,tokenizer_path,hf_config)->set[int]:
+        """Só o que o doador marca como special: "<>" e afins são texto comum."""
+        added=[]
+        if tokenizer_path:
+            with open(tokenizer_path,encoding="utf-8") as f:added=json.load(f).get("added_tokens",[])
+        if not added:
+            added=list(hf_config.get("added_tokens_decoder",{}).values())
+        if added:
+            return {self.vocab[t["content"]] for t in added if t.get("special") and t.get("content") in self.vocab}
+        # Sem metadados do doador: apenas o formato inequívoco <|...|>
+        return {i for t,i in self.vocab.items() if t.startswith("<|") and t.endswith("|>")}
     def save(self,path):
         with open(path,"w",encoding="utf-8") as f:json.dump({"vocab":self.vocab,"merges":self.merges},f,ensure_ascii=False,indent=2)
     def load(self,path):
@@ -202,6 +244,7 @@ class BPETokenizer:
         self.vocab=d["vocab"];self.id_to_token={int(i):t for t,i in self.vocab.items()}
         self.merges=[tuple(m) for m in d["merges"]];self.bos_id=self.vocab.get(self.BOS,1)
         self.eos_id=self.vocab.get(self.EOS,2);self._trained=True
+        self.special_token_ids={self.vocab[t] for t in (self.PAD,self.UNK,self.BOS,self.EOS) if t in self.vocab}
 
 class StreamDecoder:
     """Decodificação token a token sem quebrar UTF-8 multibyte.

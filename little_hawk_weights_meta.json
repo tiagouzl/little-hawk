@@ -7,8 +7,8 @@
   "d_k": 64,
   "vocab_size": 49152,
   "rope_base": 10000.0,
-  "bos_id": 1,
-  "eos_id": 2,
+  "bos_id": 0,
+  "eos_id": 0,
   "vocab": {
     "<|endoftext|>": 0,
     "<|im_start|>": 1,
