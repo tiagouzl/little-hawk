@@ -26,7 +26,7 @@ def export_full(weights="little_hawk_weights.npz", bench=False):
     from engine.engine import MultiLayerEngine
 
     meta = json.loads(Path(weights.replace(".npz", "_meta.json")).read_text())
-    eng = MultiLayerEngine(
+    eng = MultiLayerEngine(init_weights=False,
         d_model=meta["d_model"], n_heads=meta["n_heads"], n_layers=meta["n_layers"],
         sink_size=4, window_size=508, vocab_size=meta["vocab_size"],
     )

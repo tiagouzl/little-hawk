@@ -73,7 +73,7 @@ def main():
     t0 = time.perf_counter()
     tok = BPETokenizer()
     tok.load_donor_vocab(meta_path)
-    eng = MultiLayerEngine(d_model=m["d_model"], n_heads=m["n_heads"], n_layers=m["n_layers"],
+    eng = MultiLayerEngine(init_weights=False, d_model=m["d_model"], n_heads=m["n_heads"], n_layers=m["n_layers"],
                            sink_size=4, window_size=508, vocab_size=m["vocab_size"])
     eng.load_weights(args.weights)
     load_s = time.perf_counter() - t0

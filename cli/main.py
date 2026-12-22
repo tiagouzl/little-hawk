@@ -302,6 +302,7 @@ def build_tokenizer_and_engine(weights_path, eviction="fifo"):
                     int(meta["n_kv_heads"]) if meta.get("n_kv_heads") is not None else None
                 ),
                 eviction=eviction,
+                init_weights=False,
             )
         print(f"  {GREEN}✓ Carregando pesos...{RESET}")
         try:

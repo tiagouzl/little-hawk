@@ -42,6 +42,7 @@ def setup_engine_and_cache(n_ctx_target=600):
     with open(META, encoding="utf-8") as f:
         meta = json.load(f)
     eng = MultiLayerEngine(
+        init_weights=False,
         d_model=int(meta["d_model"]),
         n_heads=int(meta["n_heads"]),
         n_layers=int(meta["n_layers"]),

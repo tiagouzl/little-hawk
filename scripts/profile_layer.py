@@ -20,7 +20,7 @@ import numpy as np
 
 from engine.engine import MultiLayerEngine
 
-eng = MultiLayerEngine(d_model=576, n_heads=9, n_layers=30, sink_size=4,
+eng = MultiLayerEngine(init_weights=False, d_model=576, n_heads=9, n_layers=30, sink_size=4,
                        window_size=508, vocab_size=49152)
 eng.load_weights("little_hawk_weights.npz")
 layer = eng.layers[0]

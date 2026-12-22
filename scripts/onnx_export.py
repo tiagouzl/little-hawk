@@ -49,7 +49,7 @@ def try_export(weights="little_hawk_weights.npz", layers=1, bench=False):
 
     from engine.engine import MultiLayerEngine
 
-    eng = MultiLayerEngine(
+    eng = MultiLayerEngine(init_weights=False,
         d_model=meta["d_model"], n_heads=meta["n_heads"], n_layers=meta["n_layers"],
         sink_size=4, window_size=508, vocab_size=meta["vocab_size"],
     )

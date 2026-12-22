@@ -55,7 +55,7 @@ def load_engine_and_tokens(weights_path: str, prompt: str):
     m = json.loads(Path(meta_path).read_text(encoding="utf-8"))
     tok = BPETokenizer()
     tok.load_donor_vocab(meta_path)
-    eng = MultiLayerEngine(
+    eng = MultiLayerEngine(init_weights=False,
         d_model=m["d_model"], n_heads=m["n_heads"], n_layers=m["n_layers"],
         sink_size=4, window_size=508, vocab_size=m["vocab_size"],
     )

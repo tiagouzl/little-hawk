@@ -141,6 +141,7 @@ def load_model(weights_path: str | None = None):
                 vocab_size=int(m.get("vocab_size", len(tok.vocab))),
                 eviction=EVICTION,
                 npz_path=weights_path,
+                init_weights=False,
             )
             eng.load_weights(weights_path)
         else:

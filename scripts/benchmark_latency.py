@@ -31,7 +31,7 @@ def run_bench(weights_path: str = "little_hawk_weights.npz",
     with open(meta_path, encoding="utf-8") as f:
         meta = json.load(f)
 
-    engine = MultiLayerEngine(
+    engine = MultiLayerEngine(init_weights=False,
         d_model=int(meta["d_model"]),
         n_heads=int(meta["n_heads"]),
         n_layers=int(meta["n_layers"]),

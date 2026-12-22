@@ -66,6 +66,7 @@ def main():
 
         meta = json.loads(Path(args.weights.replace(".npz", "_meta.json")).read_text(encoding="utf-8"))
         eng = MultiLayerEngine(
+            init_weights=False,
             d_model=meta["d_model"],
             n_heads=meta["n_heads"],
             n_layers=meta["n_layers"],

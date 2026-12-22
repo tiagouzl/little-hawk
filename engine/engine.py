@@ -1,13 +1,37 @@
 """
 engine/engine.py — MultiLayerEngine para Little Hawk
 """
+import copy
 import os
 import warnings
+import zipfile
+import zlib
 
 import numpy as np
 from . import probe
 from .transformer import LlamaLayer
 from .mojo_kernels import prefill_layer_forward
+
+
+def _npz_shapes(path):
+    """Shapes lidos só do cabeçalho de cada .npy do .npz (não materializa os arrays)."""
+    fmt = np.lib.format
+    readers = {(1, 0): fmt.read_array_header_1_0, (2, 0): fmt.read_array_header_2_0}
+    shapes = {}
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if not name.endswith(".npy"):
+                continue
+            with z.open(name) as f:
+                version = fmt.read_magic(f)
+                if version not in readers:
+                    raise ValueError(f"Pesos inválidos em '{path}': {name} usa .npy {version} não suportado")
+                shape, _, dtype = readers[version](f)
+            if dtype.hasobject:
+                raise ValueError(f"Pesos inválidos em '{path}': {name} contém objetos Python")
+            shapes[name[:-4]] = shape
+    return shapes
+
 
 # Cores para output (temporário, até mover para utils)
 
@@ -15,7 +39,7 @@ from .mojo_kernels import prefill_layer_forward
 class MultiLayerEngine:
     supports_verify_chunk = True  # opt-in para speculative (engine/speculative.py)
 
-    def __init__(self,d_model=128,n_heads=4,n_layers=2,sink_size=4,window_size=28,vocab_size=512,rope_base=10000.0,seed=42,eviction="fifo",n_kv_heads=None):
+    def __init__(self,d_model=128,n_heads=4,n_layers=2,sink_size=4,window_size=28,vocab_size=512,rope_base=10000.0,seed=42,eviction="fifo",n_kv_heads=None,init_weights=True):
         env_kv = os.getenv("LITTLE_HAWK_N_KV_HEADS")
         if n_kv_heads is None and env_kv is not None and env_kv != "":
             n_kv_heads = int(env_kv)
@@ -37,24 +61,28 @@ class MultiLayerEngine:
         # Logits do passo anterior → surprisal do token atual na chegada (só modos salience)
         self._prev_logits = None
         self._scores_err_warned = False
-        rng=np.random.default_rng(seed);s=0.02
-        self.embed=rng.normal(0,s,(vocab_size,d_model)).astype(np.float32)
-        self.W_lm=rng.normal(0,s,(d_model,vocab_size)).astype(np.float32)
-        self.W_lm_t=np.ascontiguousarray(self.W_lm.T)  # [V,d] p/ sgemv rápido no step
-        self.norm_w=np.ones(d_model,dtype=np.float32)
+        # init_weights=False: quem vai chamar load_weights não paga por pesos aleatórios
+        self.embed=self.W_lm=self.W_lm_t=self.norm_w=None
         self.layers=[]
-        for _ in range(n_layers):
-            inter=d_model*4
-            self.layers.append(LlamaLayer(
-                W_q=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
-                W_k=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
-                W_v=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
-                W_o=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
-                rms_attn=np.ones(d_model,np.float32),
-                gate=rng.normal(0,s,(inter,d_model)).astype(np.float32),
-                up=rng.normal(0,s,(inter,d_model)).astype(np.float32),
-                down=rng.normal(0,s,(d_model,inter)).astype(np.float32),
-                rms_ffn=np.ones(d_model,np.float32),n_heads=n_heads,d_k=self.d_k,n_kv_heads=self.n_kv_heads))
+        if init_weights:
+            rng=np.random.default_rng(seed);s=0.02
+            self.embed=rng.normal(0,s,(vocab_size,d_model)).astype(np.float32)
+            self.W_lm=rng.normal(0,s,(d_model,vocab_size)).astype(np.float32)
+            self.W_lm_t=np.ascontiguousarray(self.W_lm.T)  # [V,d] p/ sgemv rápido no step
+            self.norm_w=np.ones(d_model,dtype=np.float32)
+            self.layers=[]
+            for _ in range(n_layers):
+                inter=d_model*4
+                self.layers.append(LlamaLayer(
+                    W_q=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
+                    W_k=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
+                    W_v=rng.normal(0,s,(self.n_kv_heads*self.d_k,d_model)).astype(np.float32),
+                    W_o=rng.normal(0,s,(d_model,d_model)).astype(np.float32),
+                    rms_attn=np.ones(d_model,np.float32),
+                    gate=rng.normal(0,s,(inter,d_model)).astype(np.float32),
+                    up=rng.normal(0,s,(inter,d_model)).astype(np.float32),
+                    down=rng.normal(0,s,(d_model,inter)).astype(np.float32),
+                    rms_ffn=np.ones(d_model,np.float32),n_heads=n_heads,d_k=self.d_k,n_kv_heads=self.n_kv_heads))
         self._init_rope(rope_base);self._init_idx()
     def _init_rope(self,base):
         i=np.arange(0,self.d_k,2,dtype=np.float32);self.inv_freq=1.0/(base**(i/self.d_k))
@@ -65,7 +93,20 @@ class MultiLayerEngine:
     def _init_idx(self):
         self.wbi=np.arange(self.W,dtype=np.int64);self.si=np.arange(self.S,dtype=np.int64)
     def load_weights(self,path):
+        """Transacional: qualquer falha deixa o motor exatamente como estava.
+
+        Ao recarregar um motor já carregado, pesos antigos e novos coexistem até o fim.
+        """
+        staged=copy.copy(self)
+        try:
+            staged._load_into(path)
+        except (zipfile.BadZipFile,zlib.error,EOFError) as e:
+            raise ValueError(f"Pesos inválidos em '{path}': arquivo corrompido ({e})") from e
+        self.__dict__.update(staged.__dict__)
+
+    def _load_into(self,path):
         data=np.load(path,allow_pickle=False)
+        shapes=_npz_shapes(path)
         self.d_model=int(data["_meta_d_model"]);self.n_heads=int(data["_meta_n_heads"])
         self.d_k=self.d_model//self.n_heads;self.n_layers=int(data["_meta_n_layers"])
         self.V=int(data["_meta_vocab_size"]);self.bos_id=int(data["_meta_bos_id"])
@@ -73,17 +114,12 @@ class MultiLayerEngine:
         req = self._n_kv_heads_req
         if req is None:
             # Sem pedido explícito: K/V nativos (GQA) se revelam pelo shape de W_k
-            rows = data["L0_W_k"].shape[0] if "L0_W_k" in data else self.d_model
+            rows = shapes["L0_W_k"][0] if shapes.get("L0_W_k") else self.d_model
             native = 0 < rows < self.d_model and rows % self.d_k == 0
             req = rows // self.d_k if native else self.n_heads
         self.n_kv_heads = int(req)
         if self.n_kv_heads<1 or self.n_heads%self.n_kv_heads:
             raise ValueError(f"n_kv_heads={self.n_kv_heads} não divide n_heads={self.n_heads}")
-        self.embed=data["embed"].astype(np.float32)
-        lm=data["lm_head"].astype(np.float32)   # [V,d] como salvo pelo transplant
-        self.W_lm=lm.T                          # [d,V] mantido p/ compatibilidade
-        self.W_lm_t=np.ascontiguousarray(lm)    # já contíguo do npz — sgemv rápido
-        self.norm_w=data["norm_w"].astype(np.float32)
         # ── Validação de integridade: chaves presentes + shapes coerentes ────
         expected={"embed":(self.V,self.d_model),"lm_head":(self.V,self.d_model),
                   "norm_w":(self.d_model,)}
@@ -91,50 +127,60 @@ class MultiLayerEngine:
         for i in range(self.n_layers):
             expected.update({f"L{i}_W_{n}":(self.d_model,self.d_model) for n in "qo"})
             for n in ("W_k","W_v"):
-                if f"L{i}_{n}" not in data:
+                if f"L{i}_{n}" not in shapes:
                     errs.append(f"ausente: L{i}_{n}")
-                elif tuple(data[f"L{i}_{n}"].shape) not in (
+                elif shapes[f"L{i}_{n}"] not in (
                     (self.d_model,self.d_model),
                     (self.n_kv_heads*self.d_k,self.d_model),
                 ):
-                    errs.append(f"L{i}_{n}: shape {tuple(data[f'L{i}_{n}'].shape)} ≠ esperado "
+                    errs.append(f"L{i}_{n}: shape {shapes[f'L{i}_{n}']} ≠ esperado "
                                 f"({self.d_model},{self.d_model}) ou ({self.n_kv_heads*self.d_k},{self.d_model})")
             expected.update({f"L{i}_rms_{n}":(self.d_model,) for n in ("attn","ffn")})
             expected.update({f"L{i}_{n}":None for n in ("gate","up","down")})
             for n in ("b_q","b_k","b_v"):
-                if f"L{i}_{n}" not in data:continue
+                if f"L{i}_{n}" not in shapes:continue
                 if n=="b_q":
                     expected[f"L{i}_{n}"]=(self.d_model,)
-                elif tuple(data[f"L{i}_{n}"].shape) not in ((self.d_model,),(self.n_kv_heads*self.d_k,)):
-                    errs.append(f"L{i}_{n}: shape {tuple(data[f'L{i}_{n}'].shape)} ≠ esperado "
+                elif shapes[f"L{i}_{n}"] not in ((self.d_model,),(self.n_kv_heads*self.d_k,)):
+                    errs.append(f"L{i}_{n}: shape {shapes[f'L{i}_{n}']} ≠ esperado "
                                 f"({self.d_model},) ou ({self.n_kv_heads*self.d_k},)")
         for key,shape in expected.items():
-            if key not in data:errs.append(f"ausente: {key}");continue
+            if key not in shapes:errs.append(f"ausente: {key}");continue
             if shape is None:continue
-            got=tuple(data[key].shape)
+            got=shapes[key]
             if got!=shape:errs.append(f"{key}: shape {got} ≠ esperado {shape}")
         inter=None
         for i in range(self.n_layers):
-            g=tuple(data[f"L{i}_gate"].shape);d=tuple(data[f"L{i}_down"].shape)
-            if g[1]!=self.d_model or d[0]!=self.d_model or g[0]!=d[1]:
-                errs.append(f"L{i}: gate{g}/down{d} incoerentes com d_model={self.d_model}")
+            g=shapes.get(f"L{i}_gate");d=shapes.get(f"L{i}_down")
+            if g is None or d is None:continue  # ausência já registrada acima
+            if len(g)!=2 or len(d)!=2 or g[1]!=self.d_model or d[0]!=self.d_model or g[0]!=d[1]:
+                errs.append(f"L{i}: gate{g}/down{d} incoerentes com d_model={self.d_model}");continue
             if inter is None:inter=g[0]
             elif g[0]!=inter:errs.append(f"L{i}: intermediate {g[0]} ≠ {inter} (L0)")
+            if shapes.get(f"L{i}_up")!=g:
+                errs.append(f"L{i}_up: shape {shapes.get(f'L{i}_up')} ≠ esperado {g}")
         if errs:
             raise ValueError(f"Pesos inválidos em '{path}':\n  "+"\n  ".join(errs[:12])
                              +(f"\n  … +{len(errs)-12} erros" if len(errs)>12 else ""))
+        # Solta as referências da cópia; o motor original só muda no sucesso
+        self.embed=self.W_lm=self.W_lm_t=self.norm_w=None
         self.layers=[]
+        self.embed=data["embed"].astype(np.float32,copy=False)
+        lm=data["lm_head"].astype(np.float32,copy=False)   # [V,d] como salvo pelo transplant
+        self.W_lm=lm.T                          # [d,V] mantido p/ compatibilidade
+        self.W_lm_t=np.ascontiguousarray(lm)    # já contíguo do npz — sgemv rápido
+        self.norm_w=data["norm_w"].astype(np.float32,copy=False)
         keys=set(data.keys())
         for i in range(self.n_layers):
-            bq=data[f"L{i}_b_q"].astype(np.float32) if f"L{i}_b_q" in keys else None
-            bk=data[f"L{i}_b_k"].astype(np.float32) if f"L{i}_b_k" in keys else None
-            bv=data[f"L{i}_b_v"].astype(np.float32) if f"L{i}_b_v" in keys else None
+            bq=data[f"L{i}_b_q"].astype(np.float32,copy=False) if f"L{i}_b_q" in keys else None
+            bk=data[f"L{i}_b_k"].astype(np.float32,copy=False) if f"L{i}_b_k" in keys else None
+            bv=data[f"L{i}_b_v"].astype(np.float32,copy=False) if f"L{i}_b_v" in keys else None
             self.layers.append(LlamaLayer(
-                W_q=data[f"L{i}_W_q"].astype(np.float32),W_k=self._take_kv_heads(data[f"L{i}_W_k"].astype(np.float32)),
-                W_v=self._take_kv_heads(data[f"L{i}_W_v"].astype(np.float32)),W_o=data[f"L{i}_W_o"].astype(np.float32),
-                rms_attn=data[f"L{i}_rms_attn"].astype(np.float32),
-                gate=data[f"L{i}_gate"].astype(np.float32),up=data[f"L{i}_up"].astype(np.float32),
-                down=data[f"L{i}_down"].astype(np.float32),rms_ffn=data[f"L{i}_rms_ffn"].astype(np.float32),
+                W_q=data[f"L{i}_W_q"].astype(np.float32,copy=False),W_k=self._take_kv_heads(data[f"L{i}_W_k"].astype(np.float32,copy=False)),
+                W_v=self._take_kv_heads(data[f"L{i}_W_v"].astype(np.float32,copy=False)),W_o=data[f"L{i}_W_o"].astype(np.float32,copy=False),
+                rms_attn=data[f"L{i}_rms_attn"].astype(np.float32,copy=False),
+                gate=data[f"L{i}_gate"].astype(np.float32,copy=False),up=data[f"L{i}_up"].astype(np.float32,copy=False),
+                down=data[f"L{i}_down"].astype(np.float32,copy=False),rms_ffn=data[f"L{i}_rms_ffn"].astype(np.float32,copy=False),
                 n_heads=self.n_heads,d_k=self.d_k,b_q=bq,
                 b_k=self._take_kv_heads(bk) if bk is not None else None,
                 b_v=self._take_kv_heads(bv) if bv is not None else None,
