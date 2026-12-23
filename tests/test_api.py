@@ -43,6 +43,7 @@ def test_health_demo(client):
     body = r.json()
     assert body["status"] == "ok"
     assert body["mode"] == "demo"
+    assert body["max_context_tokens"] == 32
 
 
 def _small_engine(**kwargs):
@@ -122,6 +123,8 @@ def test_load_model_passes_weights_path_as_npz_path(tmp_path, monkeypatch):
     api.load_model(str(npz))
     assert captured["npz_path"] == str(npz)
     assert captured["loaded"] == str(npz)
+    assert captured["window_size"] == api.WINDOW_SIZE
+    assert captured["sink_size"] == api.SINK_SIZE
 
 
 def test_generate_requires_prompt(client):

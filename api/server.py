@@ -47,6 +47,10 @@ from runtime.inference import LittleHawkInference, SamplingConfig
 from runtime.tokenizer import BPETokenizer, CORPUS
 
 MAX_CONCURRENCY = int(os.getenv("LITTLE_HAWK_MAX_CONCURRENCY", "2"))
+SINK_SIZE = int(os.getenv("LITTLE_HAWK_SINK_SIZE", "4"))
+WINDOW_SIZE = int(os.getenv("LITTLE_HAWK_WINDOW_SIZE", "508"))
+if SINK_SIZE < 0 or WINDOW_SIZE < 1:
+    raise ValueError("LITTLE_HAWK_SINK_SIZE deve ser >= 0 e LITTLE_HAWK_WINDOW_SIZE deve ser >= 1")
 TIMEOUT_SECS = float(os.getenv("LITTLE_HAWK_TIMEOUT_SECS", "300"))
 DEFAULT_WEIGHTS = os.getenv("LITTLE_HAWK_WEIGHTS", "little_hawk_weights.npz")
 EVICTION = os.getenv("LITTLE_HAWK_EVICTION", "fifo")
@@ -136,8 +140,8 @@ def load_model(weights_path: str | None = None):
                 d_model=int(m.get("d_model", 576)),
                 n_heads=int(m.get("n_heads", 9)),
                 n_layers=int(m.get("n_layers", 30)),
-                sink_size=4,
-                window_size=508,
+                sink_size=SINK_SIZE,
+                window_size=WINDOW_SIZE,
                 vocab_size=int(m.get("vocab_size", len(tok.vocab))),
                 eviction=EVICTION,
                 npz_path=weights_path,
@@ -300,6 +304,9 @@ async def health():
         "mode": "weights" if os.path.exists(DEFAULT_WEIGHTS) else "demo",
         "max_concurrency": MAX_CONCURRENCY,
         "timeout_secs": TIMEOUT_SECS,
+        "sink_size": getattr(engine, "S", SINK_SIZE),
+        "window_size": getattr(engine, "W", WINDOW_SIZE),
+        "max_context_tokens": getattr(engine, "max_cap", SINK_SIZE + WINDOW_SIZE),
         "eviction": getattr(engine, "eviction_name", "fifo"),
         "serialized": bool(engine is not None and _needs_serial_generation(engine)),
     }
