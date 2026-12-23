@@ -16,7 +16,7 @@ attention and memory are the foundations of →
   the ability to remember things.
   memory is a part of the brain and memory...
 
-30 camadas · ~134ms/token (enchimento) / ~249ms/token (estacionária) · CPU · 8GB RAM · zero evicções
+30 camadas · ~97ms/token estacionária (GQA+JIT, 1 thread, governor powersave; ~70ms com cpufreq performance) · CPU · 8GB RAM · zero evicções
 ```
 
 ---
@@ -59,6 +59,8 @@ O motor implementa:
 - **GQA → MHA expansion** — expansão de grouped-query attention para multi-head attention por repetição de grupos
 - **SwiGLU MLP** — feed-forward com ativação `silu(gate) * up @ down`, exatamente como implementado no LLaMA 2+
 - **BPE tokenizer real** — integração com o `tokenizer.json` nativo dos modelos via biblioteca Rust (`tokenizers`)
+- **Modelos Instruct** — transplante e `chat` com histórico usando o template nativo do checkpoint, BOS/EOS vindos do `tokenizer_config.json` do doador e tokens especiais proibidos na amostragem (exceto EOS)
+- **Telemetria interna opt-in** — probes leves (`engine/probe.py`, `LITTLE_HAWK_PROBE=1`) com causas correlacionadas por requisição, sem registrar texto de prompt ou de saída; ver [docs/TELEMETRIA.md](docs/TELEMETRIA.md)
 
 ---
 
@@ -165,7 +167,9 @@ Em termos de performance, NumPy chama OpenBLAS para GEMV, que é o kernel domina
 | Modelo | Params | RAM (.npz) | Latência (CPU, 1 thread, p50) | Idiomas |
 |---|---|---|---|---|
 | SmolLM-135M | 135M | ~330 MB | ~134 ms/token (enchimento) / ~249 ms/token (estacionária, >512) | EN |
-| Qwen2.5-0.5B | 500M | ~900 MB | ~400ms/token (estimado, 1 thread) | EN, PT, ZH, multilíngue |
+| SmolLM2-135M-Instruct | 135M | ~330 MB | mesma arquitetura do SmolLM-135M | EN |
+| SmolLM2-360M / 1.7B | 360M / 1.7B | — | transplante suportado, sem benchmark publicado | EN |
+| Qwen2.5-0.5B / 0.5B-Instruct | 500M | ~900 MB | ~400ms/token (estimado, 1 thread) | EN, PT, ZH, multilíngue |
 
 > Medições de 24/08/2026 pós-correção RoPE (`afa1765`) em Aspire A515-54 (i5-10210U, 1 thread BLAS, `min_p=0.05`, 600 tokens, `OMP=1`) — anteriores às otimizações de 0.9.4/0.9.5 (GQA+JIT+prep hoje ficam em ~97–113 ms/token estacionário): pico RSS ~1.28 GB, cache O(1) 70.8 MB, `profile_layer.py` breakdown ~13 ms/camada → ~398 ms/token (30L). Valores oscilam ±60% por thermal throttling — comparar sempre A/B intercalado.
 
@@ -291,9 +295,12 @@ Digite `sair`, `exit` ou `quit` para encerrar.
 Transplanta pesos de modelo HuggingFace:
 
 ```
---model         ID do modelo HF (ex: smollm-135m)
+--model         smollm-135m, smollm2-135m, smollm2-135m-instruct,
+                smollm2-360m, smollm2-1.7b ou qwen2.5-0.5b
 --layers        Número de camadas a extrair
 ```
+
+O transplante Qwen usa o checkpoint `Qwen/Qwen2.5-0.5B-Instruct` por padrão (`--model-id` no script aceita também o base). Para conversar com um checkpoint Instruct, use o subcomando `chat` com os pesos transplantados: ele monta o histórico no template nativo do modelo. Com modelo-base, o `chat` avisa que não há template de conversa e encerra — base é completador de texto, use o `infer`.
 
 ### Subcomando `api`
 
@@ -334,6 +341,10 @@ Controles operacionais (variáveis de ambiente):
 | `LITTLE_HAWK_MAX_CONCURRENCY` | `2` | Gerações simultâneas; demais ficam em fila |
 | `LITTLE_HAWK_TIMEOUT_SECS` | `300` | Timeout por stream — emite evento de erro e cancela a inferência |
 | `LITTLE_HAWK_WEIGHTS` | `little_hawk_weights.npz` | Caminho dos pesos |
+| `LITTLE_HAWK_SINK_SIZE` | `4` | Slots de attention sink do cache |
+| `LITTLE_HAWK_WINDOW_SIZE` | `508` | Slots da janela deslizante; `sink + window` é o contexto máximo |
+
+O `/health` reporta `sink_size`, `window_size` e `max_context_tokens` efetivos. Janelas maiores eliminam a cauda sequencial do prefill em prompts longos, ao custo de mais RAM — perfil medido em [docs/PERFORMANCE_API.md](docs/PERFORMANCE_API.md).
 
 A API também aceita `"min_p"` no corpo da requisição. A desconexão do cliente cancela a inferência de forma cooperativa.
 

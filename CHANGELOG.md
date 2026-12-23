@@ -4,6 +4,14 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
 ## [Unreleased]
 
+### ✨ Novos
+- Modelos **Instruct**: o transplante aceita `smollm2-135m-instruct` (além de `smollm2-135m`, `smollm2-360m` e `smollm2-1.7b`), o `chat` usa histórico com o template nativo do checkpoint (`<|im_start|>`/`<|im_end|>`) e avisa quando o checkpoint é modelo-base, sem template de conversa. O `tokenizer_config.json` do doador vira a fonte de verdade para BOS/EOS e chat template (divergência com o `_meta.json` gera warning e é corrigida), e tokens especiais do doador são proibidos na amostragem, exceto o EOS. O caminho Qwen passa `n_kv_heads` do meta para o engine (GQA nativo também no Qwen2.5-0.5B).
+- Telemetria interna opt-in (`engine/probe.py`, desligada por padrão): `LITTLE_HAWK_PROBE=1` ativa um buffer circular de até 50.000 eventos (`LITTLE_HAWK_PROBE_RING`) com causas aninhadas — a API propaga um identificador `req-N` para a thread de inferência —, consulta por tag/causa, exportação JSONL e assinantes com exceções isoladas. Eventos carregam dimensões, identificadores e tempos, nunca texto de prompt ou de saída. Detalhes em `docs/TELEMETRIA.md`.
+- API: tamanho do cache configurável por ambiente — `LITTLE_HAWK_SINK_SIZE` (padrão `4`) e `LITTLE_HAWK_WINDOW_SIZE` (padrão `508`) substituem os valores fixos do `load_model`, e o `/health` passa a reportar `sink_size`, `window_size` e `max_context_tokens`. `docs/PERFORMANCE_API.md` registra o perfil medido com janela de 1024 tokens no Aspire A515-54 (duas requisições Qwen2.5-0.5B simultâneas: ~49 s contra ~122 s com a janela padrão de 512, com uso de swap).
+
+### 🔧 Correções
+- Carregamento de pesos sem inicialização aleatória provisória: `MultiLayerEngine(init_weights=False)` não aloca pesos placeholder, e CLI, API, benchmarks e scripts de profiling passaram a usá-lo antes do `load_weights`. Os shapes são validados pelos cabeçalhos `.npy` dentro do `.npz`, sem materializar os arrays, e arquivo inválido ou corrompido levanta erro sem tocar nos pesos já carregados (`tests/test_load_memory.py`).
+
 ### ⚡ Performance (correção de métrica)
 - Governor de CPU do host (`powersave` vs `performance`) muda o passo estacionário em ~35–40%: com `powersave` o passo registrado era ~97–113 ms/token; com `cpufreq performance` + medição quente o passo GQA=3+JIT fica em **~70 ms/token** (mín 64,5). Todos os benchmarks anteriores (incl. 0.9.5) rodaram com `powersave` — o "gap" de 48–59% do roofline era em boa parte governor, não latência de GEMV.
 - Batch real (B=2–4) medido e **descartado**: o lm_head em B=4 custa ~7,7 ms/seq vs 10,8 ms/seq em B=1 (ganho ~1,3×, não os 1,9–3,6× do roofline) porque o GEMM [B,576]×[576,49152] em BLAS single-thread não entra no regime de streaming de pesos. A alavanca de batch não compensa a refatoração do engine; a frente foi fechada.
