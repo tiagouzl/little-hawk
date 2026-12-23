@@ -175,6 +175,7 @@ def test_corrupted_first_load_leaves_engine_unloaded(tmp_path):
         "scripts/onnx_export.py",
         "scripts/onnx_full.py",
         "scripts/profile_layer.py",
+        "scripts/profile_step.py",
         "scripts/cython_poc.py",
         "bench_verify_b0.py",
     ],
