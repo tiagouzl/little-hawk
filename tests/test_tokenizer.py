@@ -11,6 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from runtime.tokenizer import CORPUS, BPETokenizer, StreamDecoder
 
 
+def _hf_vocab(tokenizer):
+    """Vocab de um tokenizers.Tokenizer em qualquer versão.
+
+    tokenizers>=1.0 moveu get_vocab/encode/decode para o CompiledTokenizer
+    (mesmo tratamento de runtime/tokenizer.py); em versões antigas o método
+    vive no próprio Tokenizer.
+    """
+    compiled = tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
+    return compiled.get_vocab()
+
+
 class TestBPETokenizer:
     def test_roundtrip(self):
         tok = BPETokenizer()
@@ -162,7 +173,7 @@ def test_cached_tokenizer_config_overrides_stale_special_ids(tmp_path, monkeypat
         json.dumps({"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>"}),
         encoding="utf-8",
     )
-    vocab = t.get_vocab()
+    vocab = _hf_vocab(t)
     meta = tmp_path / "stale_meta.json"
     meta.write_text(
         json.dumps(
@@ -194,7 +205,7 @@ def test_only_special_tokens_are_marked(tmp_path, monkeypatch, cached):
         donor_dir = home / ".cache/huggingface/hub/models--Other--Model/snapshots/s1"
         donor_dir.mkdir(parents=True)
         (donor_dir / "tokenizer.json").write_text(t.to_str(), encoding="utf-8")
-    vocab = t.get_vocab()
+    vocab = _hf_vocab(t)
     meta = tmp_path / "m_meta.json"
     meta.write_text(json.dumps({"donor": "Other/Model", "vocab": vocab, "vocab_size": len(vocab)}), encoding="utf-8")
     tok = BPETokenizer()
